@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import copy
+import csv
 import hashlib
+import json
 import math
+import os
+import subprocess
+import sys
 import wave
 from pathlib import Path
 
@@ -333,3 +338,64 @@ def test_h1b_preserves_unobserved_true_room_as_zero_for_all_methods():
     trial = doorway_evaluation.RoomLocalizationTrial("call", 1, "hidden", ("a", "b"), RoomPrediction({"unknown": 1.0}, {"unknown": 1.0}, {"a": {"unknown": 1.0}, "b": {"unknown": 1.0}}))
     assert not trial.true_room_observed
     assert trial.scores == (0.0, 0.0, 0.0)
+
+
+def test_rehearsal_cli_runs_original_wavs_and_reports_incomplete_coverage(tmp_path, manifest_yaml):
+    script = EXAMPLE.parents[1] / "evaluate_doorway_hearing.py"
+    audio = _recording(SAMPLE_RATE_HZ, math.radians(60))
+    recordings = manifest_yaml["places"][0]["recordings"]
+    checksums = {}
+    for recording in recordings:
+        wav = tmp_path / recording["wav"]
+        wavfile.write(wav, SAMPLE_RATE_HZ, audio[:, np.argsort(recording["channel_order"])].astype(np.float32))
+        checksums[wav] = hashlib.sha256(wav.read_bytes()).hexdigest()
+    manifest = _write_manifest(tmp_path, manifest_yaml)
+    settings = tmp_path / "settings.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "hearing": {"ambient_db": 25, "opening_loss_db": 0.5, "margin_db": -19, "width_db": 4.6, "call_level_db": 60},
+                "sigma_deg": 10,
+                "epsilon": 0.05,
+                "tau_s": 15,
+            }
+        )
+    )
+    results = tmp_path / "results"
+    env = dict(os.environ)
+    package_root = str(Path(doorway_evaluation.__file__).resolve().parents[1])
+    env["PYTHONPATH"] = os.pathsep.join(filter(None, (package_root, env.get("PYTHONPATH"))))
+    command = [
+        sys.executable,
+        str(script),
+        "--manifest",
+        str(manifest),
+        "--belief-settings",
+        str(settings),
+        "--output",
+        str(results),
+        "--recording-kind",
+        "render",
+        "--workers",
+        "2",
+    ]
+
+    completed = subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+
+    assert "incomplete coverage" in completed.stdout
+    coverage = json.loads((results / "coverage.json").read_text())
+    assert not coverage["complete"]
+    assert coverage["h1b_unobserved_trials"] == 1
+    assert coverage["usable_places"]["h1b_free_space"] == 1
+    with (results / "summary.csv").open(newline="") as stream:
+        rows = list(csv.reader(stream))
+    markdown = (results / "summary.md").read_text()
+    assert len(rows) == 5
+    assert "insufficient_coverage" in rows[1]
+    for row in rows:
+        assert "| " + " | ".join(row) + " |" in markdown
+    assert markdown.count("descriptive_only") == 3
+    assert (results / "belief_settings.json").read_bytes() == settings.read_bytes()
+    assert checksums == {wav: hashlib.sha256(wav.read_bytes()).hexdigest() for wav in checksums}
+    assert subprocess.run(command, env=env, capture_output=True).returncode == 1

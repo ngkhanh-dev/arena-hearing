@@ -393,6 +393,36 @@ differences. A true room absent from the observed map receives zero credit
 in all three methods and is counted separately. The outputs are descriptive
 inputs for a later paired hypothesis test.
 
+### Evaluate both doorway hypotheses
+
+From the arena-hearing checkout, in the sourced Arena environment:
+
+```bash
+python arena_hearing/tools/evaluate_doorway_hearing.py \
+  --manifest "$CORPUS/manifest.yaml" \
+  --belief-settings "$FROZEN_SETTINGS" \
+  --output "$RESULTS" --recording-kind render --workers 6
+```
+
+Use the JSON settings frozen by the separate hearing calibration and tuning
+run. The CLI reads each place's original WAVs once, uses the shared bearings
+for both hypotheses, and writes the same four comparisons to `summary.md`
+and `summary.csv`. `place_metrics.csv`, `bearing_trials.csv`,
+`playback_scores.csv` and `layout_effects.csv` trace the unit of analysis and
+the within-place pairing. `recording_coverage.csv` and `provenance.json`
+carry input WAV, manifest, calibration, occupancy and settings hashes. The
+output contains a byte copy of the frozen settings.
+
+The report gives a two-sided 95% t interval on the paired differences by
+place. The one-sided tests run in order at alpha 0.025 and stop after the
+first step that does not pass. Later rows retain descriptive estimates.
+A successful run can report incomplete coverage in `coverage.json`.
+Each run uses a new output directory.
+
+Use `--recording-kind real` with an original real WAV array corpus and the
+same manifest schema. This flag records the declared provenance, and
+the same reader and scoring code handles both inputs.
+
 ## Front-end checks
 
 ```bash
