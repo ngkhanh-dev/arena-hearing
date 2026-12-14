@@ -320,6 +320,41 @@ cumulative per robot. `python3 arena_hearing/tools/replay_belief.py EPISODE_DIR`
 through the belief grid offline, from SELDnet detections or the ground-truth
 labels.
 
+### Offline doorway recordings
+
+[Manifest schema v1](arena_hearing/tools/examples/doorway_manifest.yaml) describes
+four-channel WAV takes recorded while each listener is stationary. The example
+contains placeholder WAV and occupancy paths. All file paths are relative to the
+manifest. `place_id` is unique within a manifest. Within a place, listener IDs,
+snapshot IDs, and call IDs are unique. Coordinates are in metres, yaw is in
+radians, and timestamps and durations are integer nanoseconds.
+
+`clock.local_start_ns` identifies WAV sample zero in the recorder clock and
+`clock.global_start_ns` identifies that same sample in the shared map clock.
+`clock.scale` is the ratio of shared-clock ticks to recorder ticks, normally
+close to 1. `channel_order` gives the zero-based WAV column for each row of
+`mics_m`. Optional `missing_samples` contains sorted, half-open ranges in the
+original WAV's sample numbering. A gap has placeholder samples in the WAV,
+preserving sample indices on either side. `provenance` identifies the recording
+source and optional `sha256` is checked against the original WAV.
+
+`doorway_evaluation.read_manifest` validates the input contract.
+`extract_bearings` runs the call detector at 16 kHz and returns a time-ordered
+map-frame bearing stream and per-listener coverage. Coverage includes the
+original WAV checksum, recorded intervals, full-block intervals passed to the
+detector, and the count of non-finite bearings. Recordings are opened read-only.
+Resampling and channel reordering happen in memory. The detector gets a fresh
+state after a gap, and an incomplete final block is excluded from processed
+coverage. Record a quiet lead-in and enough audio after the final playback for
+the detector to finish accumulating the bearing.
+
+Call labels and portal routes are scoring inputs. `match_playbacks` associates
+bearings with half-open playback windows using the declared clock tolerance and
+propagation allowance. It keeps the earliest detection for each listener and
+playback and reports duplicates and detections outside the windows separately.
+A non-empty portal route records its final opening's map coordinates for
+angular scoring. The bearing stream remains available before playback matching.
+
 ## Front-end checks
 
 ```bash

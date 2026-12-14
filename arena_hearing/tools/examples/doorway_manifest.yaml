@@ -1,0 +1,66 @@
+schema_version: 1
+corpus_id: doorway-example
+frame_id: map
+seed: 7
+parameters_version: default
+calibration: null
+sync_tolerance_ns: 20000000
+max_propagation_ns: 50000000
+places:
+  - building_id: building-a
+    place_id: caller-01
+    opening_count: 1
+    reference_listener_id: listener-a
+    include_h1b: true
+    recordings:
+      - listener_id: listener-a
+        door_id: west-listen-stop
+        wav: listener-a.wav
+        provenance: survey-recording-a
+        frame_id: map
+        channel_order: [2, 0, 3, 1]
+        mics_m: &mics [[0.19, 0.135, 0.22], [0.19, -0.135, 0.22], [-0.19, 0.135, 0.22], [-0.19, -0.135, 0.22]]
+        x_m: 1.0
+        y_m: 2.0
+        yaw_rad: 1.5707963267948966
+        clock:
+          local_start_ns: 0
+          global_start_ns: 10000000000
+          scale: 1.00005
+      - listener_id: listener-b
+        door_id: east-listen-stop
+        wav: listener-b.wav
+        provenance: survey-recording-b
+        frame_id: map
+        channel_order: [0, 1, 2, 3]
+        mics_m: *mics
+        x_m: 4.0
+        y_m: 2.0
+        yaw_rad: 0.0
+        clock:
+          local_start_ns: 1800000000000000000
+          global_start_ns: 10005000000
+          scale: 1.0
+    snapshots:
+      - snapshot_id: survey-01
+        stamp_ns: 10000000000
+        occupancy: occupancy.npz
+        frame_id: map
+        origin_m: [0.0, 0.0]
+        resolution_m: 0.05
+        rooms: []
+        doors: []
+        frontiers: []
+    playbacks:
+      - call_id: call-01
+        stamp_ns: 13000000000
+        duration_ns: 2000000000
+        caller_xy_m: [3.0, 4.0]
+        room_id: room-01
+    portal_routes:
+      listener-a:
+        portal_ids: [west-door]
+        last_portal_xy_m: [2.0, 2.5]
+      listener-b:
+        portal_ids: [east-door]
+        last_portal_xy_m: [4.0, 3.0]

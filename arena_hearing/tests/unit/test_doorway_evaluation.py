@@ -1,0 +1,181 @@
+from __future__ import annotations
+
+import copy
+import hashlib
+import math
+import wave
+from pathlib import Path
+
+import numpy as np
+import pytest
+import yaml
+from scipy.io import wavfile
+from scipy.signal import resample_poly
+
+from arena_hearing import doorway_evaluation
+from arena_hearing.call import FRAME, SAMPLE_RATE_HZ, Onset
+from arena_hearing.doorway_evaluation import Bearing, extract_bearings, match_playbacks, read_manifest
+
+EXAMPLE = Path(__file__).resolve().parents[2] / "tools/examples/doorway_manifest.yaml"
+
+
+@pytest.fixture
+def manifest_yaml(tmp_path):
+    data = yaml.safe_load(EXAMPLE.read_text())
+    np.savez(tmp_path / "occupancy.npz", occupancy=np.zeros((2, 2), dtype=np.int8))
+    return data
+
+
+def _write_manifest(tmp_path, data):
+    path = tmp_path / "manifest.yaml"
+    path.write_text(yaml.safe_dump(data))
+    return path
+
+
+def _recording(rate, azimuth):
+    """A repeatable two-second voiced signal arriving at four microphones."""
+    rng = np.random.default_rng(1)
+    t = np.arange(2 * rate) / rate
+    voiced = sum(np.sin(2 * np.pi * f * t + rng.uniform(0, 2 * np.pi)) / k for k, f in enumerate((220, 440, 660, 880, 1320, 1760), start=1))
+    signal = 0.02 * voiced * (0.5 + 0.5 * np.sin(2 * np.pi * 4 * t) ** 2)
+    direction = np.array([math.cos(azimuth), math.sin(azimuth), 0.0])
+    mics = np.array([[0.19, 0.135, 0.22], [0.19, -0.135, 0.22], [-0.19, 0.135, 0.22], [-0.19, -0.135, 0.22]])
+    delays = -(mics @ direction) / 343.0
+    spectrum = np.fft.rfft(signal)
+    freqs = np.fft.rfftfreq(len(signal), 1 / rate)
+    audio = rng.normal(0, 0.001, (6 * rate, 4))
+    audio[3 * rate : 5 * rate] += np.stack([np.fft.irfft(spectrum * np.exp(-2j * np.pi * freqs * delay)) for delay in delays], axis=1)
+    return audio
+
+
+def test_real_detector_reads_two_wavs_and_reports_map_frame_bearings(tmp_path, manifest_yaml):
+    data = manifest_yaml
+    recordings = data["places"][0]["recordings"]
+    audio = _recording(SAMPLE_RATE_HZ, math.radians(60))
+    float_path, pcm_path = tmp_path / "listener-a.wav", tmp_path / "listener-b.wav"
+    wavfile.write(float_path, SAMPLE_RATE_HZ, audio[:, np.argsort(recordings[0]["channel_order"])].astype(np.float32))
+    pcm = np.rint(resample_poly(audio, 3, 2, axis=0) * 32768).astype(np.int16)
+    wavfile.write(pcm_path, 24000, pcm)
+    checksums = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (float_path, pcm_path)]
+    recordings[0]["sha256"] = checksums[0].upper()
+
+    manifest = read_manifest(_write_manifest(tmp_path, data))
+    place = manifest.places[0]
+    bearings, coverage = extract_bearings(manifest, place)
+    matches = match_playbacks(manifest, place, bearings)
+
+    assert [(item.call_id, item.bearing.listener_id) for item in matches.matched] == [("call-01", "listener-a"), ("call-01", "listener-b")]
+    for match, expected in zip(matches.matched, (150, 60), strict=True):
+        error = (math.degrees(match.bearing.heading_rad) - expected + 180) % 360 - 180
+        assert abs(error) < 5
+        assert abs(match.bearing.stamp_ns - 13_000_000_000) < 100_000_000
+    assert [entry.sha256 for entry in coverage] == checksums
+    assert [hashlib.sha256(path.read_bytes()).hexdigest() for path in (float_path, pcm_path)] == checksums
+    assert coverage[0].processed_intervals_ns == ((10_000_000_000, 16_000_300_000),)
+    assert coverage[1].processed_intervals_ns == ((10_005_000_000, 16_005_000_000),)
+
+
+def test_bearings_are_reordered_and_gaps_split_replay_without_shifting_the_clock(tmp_path, manifest_yaml, monkeypatch):
+    data = manifest_yaml
+    data["places"][0]["recordings"] = data["places"][0]["recordings"][:1]
+    del data["places"][0]["portal_routes"]["listener-b"]
+    recording = data["places"][0]["recordings"][0]
+    recording["missing_samples"] = [[320, 480]]
+    # Mark a missing range whose placeholder audio must not be read by the detector.
+    audio = np.tile(np.array([0.125, 0.25, -0.5, 0.75], dtype=np.float32), (807, 1))
+    audio[320:480] = np.nan
+    wavfile.write(tmp_path / "listener-a.wav", SAMPLE_RATE_HZ, audio)
+    states = []
+
+    class StubDetector:
+        def __init__(self, mics, calibration):
+            self.calls = []
+            states.append(self)
+
+        def push(self, stamp_ns, block, moving, yaw):
+            np.testing.assert_array_equal(block, np.tile([-0.5, 0.125, 0.75, 0.25], (FRAME, 1)))
+            assert not moving
+            assert yaw == pytest.approx(math.pi / 2)
+            self.calls.append(stamp_ns)
+            return [Onset(stamp_ns, "stopped", 1.0, 0.0, math.nan if len(states) == 1 else yaw, 1, 1.0)]
+
+    monkeypatch.setattr(doorway_evaluation, "Detector", StubDetector)
+    manifest = read_manifest(_write_manifest(tmp_path, data))
+    bearings, (coverage,) = extract_bearings(manifest, manifest.places[0])
+
+    assert [state.calls for state in states] == [[10_000_000_000], [10_030_001_500]]
+    assert [bearing.stamp_ns for bearing in bearings] == [10_030_001_500]
+    assert coverage.invalid_bearings == 1
+    assert coverage.recorded_intervals_ns == ((10_000_000_000, 10_020_001_000), (10_030_001_500, 10_050_440_022))
+    assert coverage.processed_intervals_ns == ((10_000_000_000, 10_020_001_000), (10_030_001_500, 10_050_002_500))
+
+
+def test_matching_keeps_earliest_per_listener_and_uses_half_open_windows(tmp_path, manifest_yaml):
+    manifest = read_manifest(_write_manifest(tmp_path, manifest_yaml))
+    place = manifest.places[0]
+    a = "listener-a"
+    b = "listener-b"
+    observations = [Bearing("building-a", "caller-01", listener, stamp, 0.0) for listener, stamp in [(a, 13_100_000_000), (b, 15_069_999_999), (a, 12_980_000_000), (b, 15_070_000_000), (a, 12_979_999_999)]]
+    result = match_playbacks(manifest, place, observations)
+    assert [entry.bearing for entry in result.matched] == [observations[2], observations[1]]
+    assert result.duplicate == (observations[0],)
+    assert result.outside == (observations[4], observations[3])
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("frame_id", "odom", "does not match the manifest frame"),
+        ("channel_order", [0, 0, 2, 3], "channel_order"),
+        ("yaw_rad", float("nan"), "expected a finite number"),
+        ("wav", "/somewhere/listener.wav", "relative to the manifest"),
+        ("sha256", "bad-hash", "64-character hexadecimal digest"),
+        ("clock", {"local_start_ns": 0, "global_start_ns": -1, "scale": 1}, "expected an integer"),
+        ("clock", {"local_start_ns": 0, "global_start_ns": 1, "scale": 0}, "clock scale"),
+        ("missing_samples", [[9, 12], [11, 13]], "non-overlapping"),
+    ],
+)
+def test_recording_errors_have_place_listener_and_wav_context(tmp_path, manifest_yaml, field, value, match):
+    data = manifest_yaml
+    data["places"][0]["recordings"][0][field] = value
+    with pytest.raises(ValueError, match=rf"caller-01.*listener-a.*wav.*{match}"):
+        read_manifest(_write_manifest(tmp_path, data))
+
+
+def test_manifest_rejects_overlapping_playback_windows(tmp_path, manifest_yaml):
+    playbacks = manifest_yaml["places"][0]["playbacks"]
+    playbacks.append(dict(playbacks[0], call_id="call-02", stamp_ns=15_000_000_000))
+    with pytest.raises(ValueError, match="overlapping playback windows.*call-01.*call-02"):
+        read_manifest(_write_manifest(tmp_path, manifest_yaml))
+
+
+@pytest.mark.parametrize("field", ["listener_id", "snapshot_id", "call_id", "place_id"])
+def test_manifest_rejects_duplicate_ids(tmp_path, manifest_yaml, field):
+    place = manifest_yaml["places"][0]
+    rows = {"listener_id": place["recordings"], "snapshot_id": place["snapshots"], "call_id": place["playbacks"], "place_id": manifest_yaml["places"]}[field]
+    rows.append(copy.deepcopy(rows[0]))
+    with pytest.raises(ValueError, match=f"duplicate {field}"):
+        read_manifest(_write_manifest(tmp_path, manifest_yaml))
+
+
+@pytest.mark.parametrize("issue", ["missing", "truncated", "nonfinite", "stereo", "gap beyond eof", "checksum mismatch"])
+def test_invalid_audio_fails_with_listener_context(tmp_path, manifest_yaml, issue):
+    path = tmp_path / "listener-a.wav"
+    if issue == "truncated":
+        with wave.open(str(path), "wb") as wav:
+            wav.setparams((4, 2, SAMPLE_RATE_HZ, 0, "NONE", "not compressed"))
+            wav.writeframes(bytes(800))
+        path.write_bytes(path.read_bytes()[:-16])
+    elif issue == "nonfinite":
+        wavfile.write(path, SAMPLE_RATE_HZ, np.full((320, 4), np.nan, dtype=np.float32))
+    elif issue == "stereo":
+        wavfile.write(path, SAMPLE_RATE_HZ, np.zeros((320, 2), dtype=np.int16))
+    elif issue == "gap beyond eof":
+        wavfile.write(path, SAMPLE_RATE_HZ, np.zeros((320, 4), dtype=np.int16))
+        manifest_yaml["places"][0]["recordings"][0]["missing_samples"] = [[320, 330]]
+    elif issue == "checksum mismatch":
+        wavfile.write(path, SAMPLE_RATE_HZ, np.zeros((320, 4), dtype=np.int16))
+        manifest_yaml["places"][0]["recordings"][0]["sha256"] = "0" * 64
+    manifest = read_manifest(_write_manifest(tmp_path, manifest_yaml))
+    with pytest.raises(ValueError, match="building-a.*caller-01.*listener-a.*listener-a.wav"):
+        extract_bearings(manifest, manifest.places[0])
