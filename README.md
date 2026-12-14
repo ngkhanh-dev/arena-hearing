@@ -355,6 +355,18 @@ playback and reports duplicates and detections outside the windows separately.
 A non-empty portal route records its final opening's map coordinates for
 angular scoring. The bearing stream remains available before playback matching.
 
+`score_doorway_bearings` implements the H1a bearing comparison for the
+manifest's reference listener. For takes with one or two openings, it requires
+the caller and final opening headings to differ by more than 20 degrees. It
+scores the first five valid bearings among the first 60 chronological
+playbacks using inclusive 20-degree hit thresholds and a circular angular
+distance. The result is one opening-minus-caller hit-rate difference per place
+as a fraction. Missing or ineligible places retain a reason and have no delta.
+For zero openings, the result provides a detection rate over scheduled
+playbacks and a mean direct-bearing error over detected calls in radians.
+Coverage counts remain available for all groups. Multiply the fraction by 100
+for percentage points and average the scored places with equal weight.
+
 ## Front-end checks
 
 ```bash

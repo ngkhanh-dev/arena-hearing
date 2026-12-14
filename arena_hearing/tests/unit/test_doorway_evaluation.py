@@ -6,6 +6,7 @@ import math
 import wave
 from pathlib import Path
 
+import attrs
 import numpy as np
 import pytest
 import yaml
@@ -14,7 +15,7 @@ from scipy.signal import resample_poly
 
 from arena_hearing import doorway_evaluation
 from arena_hearing.call import FRAME, SAMPLE_RATE_HZ, Onset
-from arena_hearing.doorway_evaluation import Bearing, extract_bearings, match_playbacks, read_manifest
+from arena_hearing.doorway_evaluation import Bearing, angular_error_rad, extract_bearings, match_playbacks, read_manifest, score_doorway_bearings
 
 EXAMPLE = Path(__file__).resolve().parents[2] / "tools/examples/doorway_manifest.yaml"
 
@@ -179,3 +180,117 @@ def test_invalid_audio_fails_with_listener_context(tmp_path, manifest_yaml, issu
     manifest = read_manifest(_write_manifest(tmp_path, manifest_yaml))
     with pytest.raises(ValueError, match="building-a.*caller-01.*listener-a.*listener-a.wav"):
         extract_bearings(manifest, manifest.places[0])
+
+
+@pytest.fixture
+def doorway_place(tmp_path, manifest_yaml):
+    def make_place(opening_deg=40, caller_deg=85, playback_count=1, opening_count=1):
+        data = manifest_yaml
+        row = data["places"][0]
+        row["opening_count"] = opening_count
+        route = row["portal_routes"]["listener-a"]
+        route["portal_ids"] = [f"door-{i}" for i in range(opening_count)]
+        row["recordings"][0].update(x_m=0.0, y_m=0.0)
+        angle = math.radians(opening_deg)
+        route["last_portal_xy_m"] = [math.cos(angle), math.sin(angle)] if opening_count else None
+        angle = math.radians(caller_deg)
+        playback = row["playbacks"][0]
+        row["playbacks"] = [dict(playback, call_id=f"call-{i:02d}", stamp_ns=13_000_000_000 + i * 10_000_000_000, caller_xy_m=[3 * math.cos(angle), 3 * math.sin(angle)]) for i in range(playback_count)]
+        manifest = read_manifest(_write_manifest(tmp_path, data))
+        return manifest, manifest.places[0]
+
+    return make_place
+
+
+def _score_at(manifest, place, by_call_deg, listener_id="listener-a"):
+    bearings = [Bearing(place.building_id, place.place_id, listener_id, place.playbacks[index].stamp_ns, math.radians(heading)) for index, heading in by_call_deg]
+    return score_doorway_bearings(place, match_playbacks(manifest, place, bearings))
+
+
+@pytest.mark.parametrize(
+    ("opening", "caller", "bearing", "opening_hits", "caller_hits", "advantage"),
+    [
+        (40, 85, 48, 1, 0, 1.0),
+        (40, 85, 60, 1, 0, 1.0),
+        (40, 85, 85, 0, 1, -1.0),
+        (40, 70, 55, 1, 1, 0.0),
+        (40, 85, 140, 0, 0, 0.0),
+        (179, 130, -179, 1, 0, 1.0),
+    ],
+)
+def test_h1a_scores_opening_and_caller_hits_per_place(doorway_place, opening, caller, bearing, opening_hits, caller_hits, advantage):
+    manifest, place = doorway_place(opening, caller)
+    result = _score_at(manifest, place, [(0, bearing)])
+    assert result.exclusion_reason is None
+    assert result.opening_hits == opening_hits
+    assert result.caller_hits == caller_hits
+    assert result.doorway_advantage == advantage
+    assert result.trials[0].call_id == "call-00"
+
+
+def test_circular_error_wraps_across_180_degrees():
+    assert math.degrees(angular_error_rad(math.radians(179), math.radians(-179))) == pytest.approx(2)
+
+
+@pytest.mark.parametrize(("separation", "expected_reason"), [(19.99, "reference_headings_too_close"), (20, "reference_headings_too_close"), (20.01, None)])
+def test_h1a_requires_reference_headings_more_than_twenty_degrees_apart(doorway_place, separation, expected_reason):
+    manifest, place = doorway_place(40, 40 + separation)
+    result = _score_at(manifest, place, [(0, 40)])
+    assert result.exclusion_reason == expected_reason
+    assert result.detected_count == 1
+    if expected_reason:
+        assert result.doorway_advantage is None
+
+
+def test_h1a_uses_first_five_reference_detections_from_first_sixty_playbacks(doorway_place):
+    manifest, place = doorway_place(playback_count=62)
+    # Some events are missed. Detections beyond playback 59 do not affect evaluation.
+    events = [(61, 40), (60, 40), (58, 40), (57, 40), (25, 40), (8, 85), (4, 85), (3, 40)]
+    result = _score_at(manifest, place, events)
+    assert result.playback_count == 60
+    assert result.detected_count == 6
+    assert [trial.call_id for trial in result.trials] == ["call-03", "call-04", "call-08", "call-25", "call-57"]
+    assert result.doorway_advantage == pytest.approx(0.2)
+
+
+def test_h1a_retains_misses_and_ignores_detections_from_other_listeners(doorway_place):
+    manifest, place = doorway_place(playback_count=3)
+    result = _score_at(manifest, place, [(1, 40)], listener_id="listener-b")
+    assert result.exclusion_reason == "no_reference_bearings"
+    assert result.playback_count == 3
+    assert result.detected_count == 0
+    assert result.detection_rate == 0.0
+    assert result.doorway_advantage is None
+
+
+def test_direct_sound_reports_detection_rate_and_all_detected_caller_errors(doorway_place):
+    manifest, place = doorway_place(caller_deg=179, opening_count=0, playback_count=8)
+    result = _score_at(manifest, place, [(index, -179) for index in range(1, 8)])
+    assert result.exclusion_reason is None
+    assert (result.detected_count, result.playback_count, len(result.trials)) == (7, 8, 7)
+    assert result.detection_rate == pytest.approx(7 / 8)
+    assert math.degrees(result.mean_caller_error_rad) == pytest.approx(2)
+    assert result.opening_hits is None
+    assert result.doorway_advantage is None
+
+
+def test_each_place_returns_a_single_delta_even_when_detection_counts_differ(doorway_place):
+    manifest, place = doorway_place(playback_count=5)
+    one = _score_at(manifest, place, [(0, 40)])
+    other = attrs.evolve(place, place_id="caller-02")
+    five = _score_at(manifest, other, [(i, 85) for i in range(5)])
+    assert [one.doorway_advantage, five.doorway_advantage] == [1, -1]
+    assert (one.doorway_advantage + five.doorway_advantage) / 2 == 0
+
+
+@pytest.mark.parametrize(
+    ("caller_positions", "expected_reason"),
+    [([], "no_playbacks"), ([(0.0, 0.0)], "undefined_caller_heading"), ([(1.0, 1.0), (1.0, 2.0)], "caller_position_changed")],
+)
+def test_h1a_records_unusable_caller_geometry(doorway_place, caller_positions, expected_reason):
+    manifest, place = doorway_place(playback_count=3)
+    playbacks = tuple(attrs.evolve(playback, caller_xy_m=xy) for playback, xy in zip(place.playbacks[: len(caller_positions)], caller_positions, strict=True))
+    updated = attrs.evolve(place, playbacks=playbacks)
+    result = _score_at(manifest, updated, [])
+    assert result.exclusion_reason == expected_reason
+    assert result.doorway_advantage is None

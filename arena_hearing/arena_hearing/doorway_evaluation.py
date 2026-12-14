@@ -1,4 +1,4 @@
-"""Offline microphone-array recordings and timestamped bearings for doorway evaluation."""
+"""Offline microphone-array recordings and bearing metrics for doorway evaluation."""
 
 from __future__ import annotations
 
@@ -20,6 +20,9 @@ from arena_hearing.call import FRAME, SAMPLE_RATE_HZ, Calibration, Detector, def
 
 CHANNELS = 4
 NS_PER_S = 1_000_000_000
+BEARING_TOLERANCE_RAD = math.radians(20.0)
+MAX_PLAYBACKS = 60
+MAX_BEARING_TRIALS = 5
 
 
 @attrs.frozen
@@ -124,6 +127,57 @@ class PlaybackMatches:
     matched: tuple[MatchedBearing, ...]
     duplicate: tuple[Bearing, ...]
     outside: tuple[Bearing, ...]
+
+
+@attrs.frozen
+class DoorwayBearingTrial:
+    call_id: str
+    caller_error_rad: float
+    opening_error_rad: float | None
+
+    @property
+    def near_caller(self) -> bool:
+        return _within_bearing_tolerance(self.caller_error_rad)
+
+    @property
+    def near_opening(self) -> bool:
+        return self.opening_error_rad is not None and _within_bearing_tolerance(self.opening_error_rad)
+
+
+@attrs.frozen
+class DoorwayBearingMetrics:
+    """One place is one observational unit, independent of its number of detections."""
+
+    building_id: str
+    place_id: str
+    listener_id: str
+    opening_count: int
+    playback_count: int
+    detected_count: int
+    trials: tuple[DoorwayBearingTrial, ...]
+    exclusion_reason: str | None = None
+
+    @property
+    def detection_rate(self) -> float | None:
+        return self.detected_count / self.playback_count if self.playback_count else None
+
+    @property
+    def caller_hits(self) -> int:
+        return sum(trial.near_caller for trial in self.trials)
+
+    @property
+    def opening_hits(self) -> int | None:
+        return sum(trial.near_opening for trial in self.trials) if self.opening_count else None
+
+    @property
+    def mean_caller_error_rad(self) -> float | None:
+        return math.fsum(trial.caller_error_rad for trial in self.trials) / len(self.trials) if self.trials else None
+
+    @property
+    def doorway_advantage(self) -> float | None:
+        """Opening hit rate minus caller hit rate as a fraction. Undefined for direct sound or an excluded place."""
+        opening_hits = self.opening_hits
+        return (opening_hits - self.caller_hits) / len(self.trials) if opening_hits is not None and self.trials else None
 
 
 def _object(value: object) -> Mapping[str, object]:
@@ -425,3 +479,50 @@ def match_playbacks(manifest: Manifest, place: Place, bearings: Iterable[Bearing
             seen.add(key)
             matched.append(MatchedBearing(playback.call_id, bearing))
     return PlaybackMatches(tuple(matched), tuple(duplicate), tuple(outside))
+
+
+def angular_error_rad(first_rad: float, second_rad: float) -> float:
+    """Unsigned distance between headings on the circle, within [0, pi]."""
+    delta = first_rad - second_rad
+    return abs(math.atan2(math.sin(delta), math.cos(delta)))
+
+
+def _within_bearing_tolerance(error_rad: float) -> bool:
+    return error_rad <= BEARING_TOLERANCE_RAD or math.isclose(error_rad, BEARING_TOLERANCE_RAD, rel_tol=0, abs_tol=1e-12)
+
+
+def _heading_to(pose: tuple[float, float, float], point_xy: tuple[float, ...]) -> float | None:
+    dx, dy = point_xy[0] - pose[0], point_xy[1] - pose[1]
+    return None if dx == dy == 0 else math.atan2(dy, dx)
+
+
+def score_doorway_bearings(place: Place, matches: PlaybackMatches) -> DoorwayBearingMetrics:
+    """Score the reference listener for H1a, or describe direct bearings at zero openings."""
+    playbacks = sorted(place.playbacks, key=lambda playback: playback.stamp_ns)[:MAX_PLAYBACKS]
+    reference = next(recording for recording in place.recordings if recording.listener_id == place.reference_listener_id)
+    heard = {detection.call_id: detection.bearing.heading_rad for detection in matches.matched if detection.bearing.listener_id == reference.listener_id and math.isfinite(detection.bearing.heading_rad)}
+    detected = [(playback.call_id, heard[playback.call_id]) for playback in playbacks if playback.call_id in heard]
+    metrics = DoorwayBearingMetrics(place.building_id, place.place_id, reference.listener_id, place.opening_count, len(playbacks), len(detected), ())
+    if not playbacks:
+        return attrs.evolve(metrics, exclusion_reason="no_playbacks")
+    caller_positions = {playback.caller_xy_m for playback in playbacks}
+    if len(caller_positions) != 1:
+        return attrs.evolve(metrics, exclusion_reason="caller_position_changed")
+    caller_heading = _heading_to(reference.pose, playbacks[0].caller_xy_m)
+    if caller_heading is None:
+        return attrs.evolve(metrics, exclusion_reason="undefined_caller_heading")
+
+    opening_heading = None
+    if place.opening_count:
+        opening_xy = place.portal_routes[reference.listener_id].last_portal_xy_m
+        opening_heading = _heading_to(reference.pose, opening_xy) if opening_xy is not None else None
+        if opening_heading is None:
+            return attrs.evolve(metrics, exclusion_reason="undefined_opening_heading")
+        if _within_bearing_tolerance(angular_error_rad(caller_heading, opening_heading)):
+            return attrs.evolve(metrics, exclusion_reason="reference_headings_too_close")
+        detected = detected[:MAX_BEARING_TRIALS]
+
+    if not detected:
+        return attrs.evolve(metrics, exclusion_reason="no_reference_bearings")
+    trials = tuple(DoorwayBearingTrial(call_id, angular_error_rad(heading, caller_heading), None if opening_heading is None else angular_error_rad(heading, opening_heading)) for call_id, heading in detected)
+    return attrs.evolve(metrics, trials=trials)
