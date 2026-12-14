@@ -294,3 +294,42 @@ def test_h1a_records_unusable_caller_geometry(doorway_place, caller_positions, e
     result = _score_at(manifest, updated, [])
     assert result.exclusion_reason == expected_reason
     assert result.doorway_advantage is None
+
+
+@pytest.mark.parametrize("same_door", [False, True])
+def test_h1b_uses_two_distinct_doors_and_one_common_checkpoint(tmp_path, manifest_yaml, monkeypatch, same_door):
+    from arena_hearing.doorway_belief import BeliefSettings, HearingModel, RoomPrediction
+
+    data = manifest_yaml
+    if same_door:
+        data["places"][0]["recordings"][1]["door_id"] = data["places"][0]["recordings"][0]["door_id"]
+    manifest = read_manifest(_write_manifest(tmp_path, data))
+    place = manifest.places[0]
+    stamp = place.playbacks[0].stamp_ns
+    bearings = tuple(Bearing(place.building_id, place.place_id, row.listener_id, stamp, 0.0) for row in place.recordings)
+
+    def replay(snapshots, poses, intervals, stream, checkpoints, settings):
+        assert snapshots == place.snapshots
+        assert not intervals
+        assert stream == bearings
+        (checkpoint,) = checkpoints
+        assert checkpoint == stamp + place.playbacks[0].duration_ns + manifest.sync_tolerance_ns + manifest.max_propagation_ns - 1
+        assert set(poses) == {"listener-a", "listener-b"}
+        return {checkpoint: RoomPrediction({"room-01": 0.5, "other": 0.5}, {"room-01": 0.4, "other": 0.6}, {"listener-a": {"room-01": 1.0}, "listener-b": {"room-01": 0.1, "other": 0.9}})}
+
+    monkeypatch.setattr(doorway_evaluation, "replay_room_beliefs", replay)
+    metrics = doorway_evaluation.score_caller_rooms(manifest, place, bearings, (), BeliefSettings(HearingModel(20, 2, 25, 0.5), 0.2, 0.01, 30))
+    if same_door:
+        assert not metrics.trials
+        assert metrics.exclusion_reason == "no_two_door_playbacks"
+    else:
+        assert metrics.mean_scores == pytest.approx((0.5, 0.0, 0.5))
+        assert metrics.doorway_advantages == pytest.approx((0.5, 0.0))
+
+
+def test_h1b_preserves_unobserved_true_room_as_zero_for_all_methods():
+    from arena_hearing.doorway_belief import RoomPrediction
+
+    trial = doorway_evaluation.RoomLocalizationTrial("call", 1, "hidden", ("a", "b"), RoomPrediction({"unknown": 1.0}, {"unknown": 1.0}, {"a": {"unknown": 1.0}, "b": {"unknown": 1.0}}))
+    assert not trial.true_room_observed
+    assert trial.scores == (0.0, 0.0, 0.0)

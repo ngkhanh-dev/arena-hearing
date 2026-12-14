@@ -367,6 +367,32 @@ playbacks and a mean direct-bearing error over detected calls in radians.
 Coverage counts remain available for all groups. Multiply the fraction by 100
 for percentage points and average the scored places with equal weight.
 
+`score_caller_rooms` evaluates H1b on the same offline input. It uses a
+doorway graph, a shared free-space model, and one separate doorway belief per
+listener. All three receive the same bearings, recorded-audio intervals, and
+observed occupancy snapshots. Only the scorer uses playback windows and true
+room labels. It scores at most five playbacks per preselected position and
+requires a bearing at two distinct listening doors for each playback.
+
+The graph connects observed doorway sides through free room cells. It uses
+octile grid distances, a cell-centre anchor for each observed frontier
+annotation and a separate unknown state. It carries belief by position when a
+snapshot changes. Occupancy must use `-1` for unknown, `0` for free and `100`
+for occupied cells. Door annotations use `door_id`, `center_xy_m` and
+`observed_room_ids`. Room and frontier annotations use `room_id` and
+`cells_rc`. Direct, unobstructed paths use the caller-cell direction. Occluded
+paths use the last opening on the route toward the listener. A missing route
+adds no silence evidence. The free-space model uses a constant floor for the
+unknown state. The doorway model can reach it through an observed frontier.
+
+Fit the hearing curve with `doorway_belief.fit_hearing_model` on calibration
+playbacks containing both heard and missed cases. Pass frozen
+`BeliefSettings` to all methods after tuning on a separate layout. The scorer
+returns room masses, fractional top-1 credit for ties, and per-place
+differences. A true room absent from the observed map receives zero credit
+in all three methods and is counted separately. The outputs are descriptive
+inputs for a later paired hypothesis test.
+
 ## Front-end checks
 
 ```bash

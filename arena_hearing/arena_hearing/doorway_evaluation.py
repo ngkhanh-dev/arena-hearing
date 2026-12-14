@@ -17,6 +17,7 @@ from scipy.io import wavfile
 from scipy.signal import resample_poly
 
 from arena_hearing.call import FRAME, SAMPLE_RATE_HZ, Calibration, Detector, default_calibration, load_calibration
+from arena_hearing.doorway_belief import BeliefSettings, RoomPrediction, replay_room_beliefs
 
 CHANNELS = 4
 NS_PER_S = 1_000_000_000
@@ -526,3 +527,98 @@ def score_doorway_bearings(place: Place, matches: PlaybackMatches) -> DoorwayBea
         return attrs.evolve(metrics, exclusion_reason="no_reference_bearings")
     trials = tuple(DoorwayBearingTrial(call_id, angular_error_rad(heading, caller_heading), None if opening_heading is None else angular_error_rad(heading, opening_heading)) for call_id, heading in detected)
     return attrs.evolve(metrics, trials=trials)
+
+
+@attrs.frozen
+class RoomLocalizationTrial:
+    call_id: str
+    stamp_ns: int
+    room_id: str
+    listener_ids: tuple[str, ...]
+    prediction: RoomPrediction | None
+
+    @property
+    def true_room_observed(self) -> bool:
+        return self.prediction is not None and self.room_id in self.prediction.doorway
+
+    @property
+    def scores(self) -> tuple[float, float, float]:
+        """Doorway, free-space, and mean individual-listener top-1 score."""
+        if not self.true_room_observed or self.prediction is None:
+            return 0.0, 0.0, 0.0
+        return (
+            room_top_score(self.prediction.doorway, self.room_id),
+            room_top_score(self.prediction.free_space, self.room_id),
+            math.fsum(room_top_score(self.prediction.per_listener[listener], self.room_id) for listener in self.listener_ids) / len(self.listener_ids),
+        )
+
+
+@attrs.frozen
+class RoomLocalizationMetrics:
+    building_id: str
+    place_id: str
+    opening_count: int
+    trials: tuple[RoomLocalizationTrial, ...]
+    exclusion_reason: str | None = None
+
+    @property
+    def mean_scores(self) -> tuple[float, float, float] | None:
+        if not self.trials:
+            return None
+        doorway, free_space, individual = zip(*(trial.scores for trial in self.trials), strict=True)
+        n = len(self.trials)
+        return math.fsum(doorway) / n, math.fsum(free_space) / n, math.fsum(individual) / n
+
+    @property
+    def doorway_advantages(self) -> tuple[float, float] | None:
+        scores = self.mean_scores
+        return None if scores is None else (scores[0] - scores[1], scores[0] - scores[2])
+
+
+def room_top_score(mass: Mapping[str, float], room_id: str) -> float:
+    """Split top-1 credit across rooms tied for highest mass."""
+    if room_id not in mass:
+        return 0.0
+    best = max(mass.values())
+    if not math.isclose(mass[room_id], best, rel_tol=1e-9, abs_tol=1e-12):
+        return 0.0
+    return 1.0 / sum(math.isclose(value, best, rel_tol=1e-9, abs_tol=1e-12) for value in mass.values())
+
+
+def score_caller_rooms(
+    manifest: Manifest,
+    place: Place,
+    bearings: Iterable[Bearing],
+    coverage: Iterable[RecordingCoverage],
+    settings: BeliefSettings,
+) -> RoomLocalizationMetrics:
+    """Evaluate H1b at each eligible playback's last in-window instant."""
+    if not place.include_h1b:
+        return RoomLocalizationMetrics(place.building_id, place.place_id, place.opening_count, (), "not_selected_for_h1b")
+    bearings = tuple(bearings)
+    matches = match_playbacks(manifest, place, (bearing for bearing in bearings if math.isfinite(bearing.heading_rad)))
+    listeners_by_call = {}
+    for match in matches.matched:
+        listeners_by_call.setdefault(match.call_id, []).append(match.bearing.listener_id)
+    doors = {recording.listener_id: recording.door_id for recording in place.recordings}
+    windows = _playback_windows(place.playbacks, manifest.sync_tolerance_ns, manifest.max_propagation_ns)
+    selected = []
+    for _, end, playback in windows[:MAX_PLAYBACKS]:
+        listeners = tuple(sorted(set(listeners_by_call.get(playback.call_id, ()))))
+        if len({doors[listener] for listener in listeners if doors[listener] is not None}) >= 2:
+            selected.append((end - 1, playback, listeners))
+            if len(selected) == MAX_BEARING_TRIALS:
+                break
+    if not selected:
+        return RoomLocalizationMetrics(place.building_id, place.place_id, place.opening_count, (), "no_two_door_playbacks")
+    stops = {recording.listener_id: recording.pose[:2] for recording in place.recordings}
+    predictions = replay_room_beliefs(
+        place.snapshots,
+        stops,
+        {item.listener_id: item.processed_intervals_ns for item in coverage},
+        bearings,
+        (stamp for stamp, _, _ in selected),
+        settings,
+    )
+    trials = tuple(RoomLocalizationTrial(playback.call_id, stamp, playback.room_id, listeners, predictions.get(stamp)) for stamp, playback, listeners in selected)
+    return RoomLocalizationMetrics(place.building_id, place.place_id, place.opening_count, trials)
