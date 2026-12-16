@@ -3,7 +3,7 @@ import math
 import numpy as np
 import pytest
 
-from arena_hearing.closed_form import Detection, Listener, Room, Settings, TeamBelief, Worker, decide, margin, probability, rank_rooms, utility
+from arena_hearing.closed_form import Detection, Listener, Pause, Room, Settings, TeamBelief, Worker, decide, margin, probability, rank_rooms, utility
 from arena_hearing.doorway_belief import UNKNOWN, RouteField
 from arena_hearing.observed_rooms import Grid, ObservedRooms, fuse
 from arena_hearing.online_schedule import Schedule
@@ -115,7 +115,7 @@ def test_greedy_selects_a_positive_stop_then_a_positive_worker_pause() -> None:
     distances[geo.index(xy)] = 0.5
     result = decide(geo, belief, 0, 0.0, 30.0, (robot,), (worker,), {"a": distances})
     assert len(result.stops) == 1 and result.stops[0].door == door
-    assert result.pauses == (("worker", result.stops[0].dwell),)
+    assert result.pauses == (Pause("worker", result.stops[0].due, min(result.stops[0].dwell, result.stops[0].due + conf.call_window)),)
     selected = [row for row in result.scores if row["selected"]]
     assert [row["kind"] for row in selected] == ["listen", "pause"]
     assert all(float(row["gain_s"]) > 0.0 for row in selected)
@@ -150,12 +150,26 @@ def test_policy_issues_cue_and_worker_pause_after_the_executor_confirms_stationa
     policy.pending = {"jackal": None}
     policy.dwell_targets = {"jackal": duration}
     policy.cues = ("jackal",)
-    policy.pauses = (("worker", 4.0),)
+    policy.pauses = (Pause("worker", 1.0, 3.0),)
     robot = Listener("jackal", (1.0, 1.0), True, True)
     worker = Worker("worker", (2.0, 1.0), True)
     assert policy.step(100_000_000, 10_000_000_000, {}, (robot,), (worker,), ())[0] == []
     policy.seen_event(dict(episode_id=1, sim_ns=200_000_000, actor="jackal", policy="closed_form", kind="listen", event="applied", detail="stationary"))
     actions, _ = policy.step(300_000_000, 10_000_000_000, {}, (robot,), (worker,), ())
     assert [(a.actor, a.kind) for a in actions] == [("jackal", "call_out"), ("worker", "pause")]
-    assert actions[1].duration_ns == 3_900_000_000
+    assert actions[1].at_ns == 1_300_000_000
+    assert actions[1].duration_ns == 2_000_000_000
     assert policy.step(400_000_000, 10_000_000_000, {}, (robot,), (worker,), ())[0] == []
+
+
+def test_replanning_keeps_a_searcher_and_deduplicates_pending_role_updates() -> None:
+    geo = room_map()
+    grid = Grid(geo.grid.data, geo.grid.origin, geo.grid.resolution)
+    policy = Schedule(1, 0, Settings(), geo.grid.resolution, 50)
+    team = (Listener("jackal_1", (2.625, 1.625), True, False), Listener("jackal_2", (4.625, 1.625), True, False))
+    actions, trace = policy.step(1_000_000_000, 20_000_000_000, {"jackal_1": (1, grid)}, team, (), ())
+    assert trace is not None
+    assert trace["roles"] == {"jackal_1": "listener", "jackal_2": "searcher"}
+    assert [(a.actor, a.role) for a in actions if a.kind == "role"] == [("jackal_1", "listener")]
+    actions, _ = policy.step(2_000_000_000, 19_000_000_000, {"jackal_1": (1, grid)}, team, (), ())
+    assert all(a.kind != "role" for a in actions)

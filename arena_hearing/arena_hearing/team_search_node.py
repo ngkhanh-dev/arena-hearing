@@ -94,7 +94,7 @@ class TeamSearchNode(ArenaMixinNode):
             worker_db=team.CLOSED_FORM_WORKER_DB.value, door_loss_db=team.CLOSED_FORM_DOOR_LOSS.value, midpoint_db=team.CLOSED_FORM_MIDPOINT.value,
             width_db=team.CLOSED_FORM_WIDTH.value, moving_gate_db=team.CLOSED_FORM_MOVING_GATE.value, tau=team.CLOSED_FORM_TAU.value,
             caller_prior=team.CLOSED_FORM_PRIOR.value, answer_delay=team.CLOSED_FORM_ANSWER_DELAY.value,
-            clearance=team.CLOSED_FORM_CLEARANCE.value, allow_cue=team.CLOSED_FORM_CUE.value,
+            call_window=team.CLOSED_FORM_CALL_WINDOW.value, clearance=team.CLOSED_FORM_CLEARANCE.value, allow_cue=team.CLOSED_FORM_CUE.value,
         )
         self._tf_buffer = tf2_ros.Buffer()
         self._tf_listener = ThreadedTransformListener(self._tf_buffer)

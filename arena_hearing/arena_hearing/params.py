@@ -204,6 +204,7 @@ class TeamGroup(ParamGroup):
     CLOSED_FORM_TAU = Param[float]("team.closed_form.belief_tau_s", 35.0, "Belief relaxation time.", constraint=Range(lo=0.0, lo_open=True))
     CLOSED_FORM_PRIOR = Param[int]("team.closed_form.caller_prior", 2, "Expected number of callers before search.", constraint=Range(lo=1))
     CLOSED_FORM_ANSWER_DELAY = Param[float]("team.closed_form.answer_delay_s", 1.0, "Expected cue-to-answer delay.", constraint=Range(lo=0.0))
+    CLOSED_FORM_CALL_WINDOW = Param[float]("team.closed_form.call_window_s", 2.0, "Duration of a predicted call or answer that can benefit from a pause.", constraint=Range(lo=0.0, lo_open=True))
     CLOSED_FORM_CLEARANCE = Param[float]("team.closed_form.clearance_m", 0.27, "Minimum goal clearance and worker range clamp.", constraint=Range(lo=0.0, lo_open=True))
     CLOSED_FORM_CUE = Param[bool]("team.closed_form.call_out", True, "Consider cue-assisted listen candidates.")
     ROBOTS = Param[str]("team.robots", "jackal_1,jackal_2", "Comma-separated search robot names.")

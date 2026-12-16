@@ -9,7 +9,7 @@ from typing import cast
 import numpy as np
 from scipy.special import expit, logsumexp
 
-from arena_hearing.doorway_belief import UNKNOWN, XY, DoorwayGraph, RouteField
+from arena_hearing.doorway_belief import XY, DoorwayGraph, RouteField
 from arena_hearing.observed_rooms import ObservedRooms
 
 
@@ -29,6 +29,7 @@ class Settings:
     tau: float = 35.0
     caller_prior: int = 2
     answer_delay: float = 1.0
+    call_window: float = 2.0
     clearance: float = 0.27
     allow_cue: bool = True
 
@@ -151,7 +152,7 @@ def rank_rooms(names: np.ndarray, intensity: np.ndarray, distances: np.ndarray, 
         mask = (names == name) & np.isfinite(distances)
         weight = intensity[mask]
         mass = float(intensity[names == name].sum())
-        if name != UNKNOWN and weight.sum() > 0:
+        if weight.sum() > 0:
             distance = max(0.05, float(np.average(distances[mask], weights=weight)))
             ordered.append((name, mass, distance))
     result, travelled = [], 0.0
@@ -176,9 +177,16 @@ class Stop:
 
 
 @dataclass(frozen=True)
+class Pause:
+    worker: str
+    start: float
+    end: float
+
+
+@dataclass(frozen=True)
 class Decision:
     stops: tuple[Stop, ...]
-    pauses: tuple[tuple[str, float], ...]
+    pauses: tuple[Pause, ...]
     scores: tuple[dict[str, object], ...]
     rooms: tuple[Room, ...]
 
@@ -200,7 +208,9 @@ def decide(
         ranked_from = list(nav.values())
     if not ranked_from:
         return Decision((), (), (), ())
-    distances = np.append(np.min(ranked_from, axis=0), np.inf)
+    known = np.min(ranked_from, axis=0)
+    unknown_entry = float(np.min(known[geometry.frontier], initial=np.inf))
+    distances = np.append(known, unknown_entry)
     rooms = rank_rooms(graph.room_names, mass, distances, conf.speed)
     if not rooms:
         return Decision((), (), (), rooms)
@@ -227,16 +237,16 @@ def decide(
     drive_rate = {r.name: rates(r.name, True, empty) for r in listeners}
     drive = -np.expm1(-horizon * sum(drive_rate.values(), start=np.zeros(len(rooms))))
 
-    def score(stops: tuple[Stop, ...], pauses: tuple[tuple[str, float], ...]) -> tuple[float, float, float]:
+    def score(stops: tuple[Stop, ...], pauses: tuple[Pause, ...]) -> tuple[float, float, float]:
         hazard = horizon * sum(drive_rate.values(), start=np.zeros(len(rooms)))
         for stop in stops:
             hazard -= stop.dwell * drive_rate[stop.robot]
-            # Split the exposure at each worker resume time.
-            edges = sorted({stop.due, stop.dwell, *(end for _, end in pauses if stop.due < end < stop.dwell)})
+            # Split exposure at the boundaries of any worker pause.
+            edges = sorted({stop.due, stop.dwell, *(edge for pause in pauses for edge in (pause.start, pause.end) if stop.due < edge < stop.dwell)})
             for start, end in zip(edges[:-1], edges[1:], strict=True):
-                quiet = frozenset(worker for worker, until in pauses if until > start)
+                quiet = frozenset(pause.worker for pause in pauses if pause.start <= start < pause.end)
                 hazard += (end - start) * rates(stop.robot, False, quiet)
-        cost = sum(s.dwell + conf.speed / conf.braking for s in stops) + conf.pause_cost * sum(end for _, end in pauses)
+        cost = sum(s.dwell + conf.speed / conf.braking for s in stops) + conf.pause_cost * sum(pause.end - pause.start for pause in pauses)
         return utility(rooms, -np.expm1(-hazard), drive, cost)
 
     natural = max(0.0, period - (now - belief.last_call)) if belief.last_call is not None else period
@@ -256,10 +266,10 @@ def decide(
                         candidates.append(Stop(r.name, door, dwell, due, cue))
 
     chosen: tuple[Stop, ...] = ()
-    pauses: tuple[tuple[str, float], ...] = ()
+    pauses: tuple[Pause, ...] = ()
     scores: list[dict[str, object]] = []
     base = 0.0
-    while candidates:
+    while candidates and len(chosen) < max(1, len(listeners) - 1):
         best, gain, best_row = None, 1e-9, None
         for candidate in candidates:
             v, c, u = score((*chosen, candidate), pauses)
@@ -278,17 +288,18 @@ def decide(
     while chosen and workers_left:
         best_pause, gain, best_row = None, 1e-9, None
         for worker in workers_left:
-            for end in sorted({item.dwell for item in chosen}):
-                v, c, u = score(chosen, (*pauses, (worker, end)))
-                pause_row: dict[str, object] = dict(kind="pause", actor=worker, dwell_s=end, value_s=v, cost_s=c, gain_s=u - base, selected=False, reason="nonpositive_gain" if u - base <= 1e-9 else "lower_marginal_gain")
+            for start, end in sorted({(item.due, min(item.dwell, item.due + conf.call_window)) for item in chosen}):
+                pause = Pause(worker, start, end)
+                v, c, u = score(chosen, (*pauses, pause))
+                pause_row: dict[str, object] = dict(kind="pause", actor=worker, due_s=start, dwell_s=end - start, value_s=v, cost_s=c, gain_s=u - base, selected=False, reason="nonpositive_gain" if u - base <= 1e-9 else "lower_marginal_gain")
                 scores.append(pause_row)
                 if u - base > gain:
-                    best_pause, gain, best_row = (worker, end), u - base, pause_row
+                    best_pause, gain, best_row = pause, u - base, pause_row
         if best_pause is None or best_row is None:
             break
         best_row["selected"] = True
         best_row["reason"] = "maximum_positive_marginal_gain"
         pauses = (*pauses, best_pause)
         base += gain
-        workers_left.remove(best_pause[0])
+        workers_left.remove(best_pause.worker)
     return Decision(chosen, pauses, tuple(scores), rooms)

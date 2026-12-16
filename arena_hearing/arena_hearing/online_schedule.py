@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from arena_hearing.closed_form import Decision, Detection, Listener, Settings, TeamBelief, Worker, decide
+from arena_hearing.closed_form import Decision, Detection, Listener, Pause, Settings, TeamBelief, Worker, decide
 from arena_hearing.doorway_belief import XY
 from arena_hearing.observed_rooms import Grid, ObservedRooms, fuse
 from arena_hearing.team_schedule import NS, Action
@@ -33,7 +33,8 @@ class Schedule:
     pending: dict[str, int | None] = field(default_factory=dict)
     dwell_targets: dict[str, int] = field(default_factory=dict)
     cues: tuple[str, ...] = ()
-    pauses: tuple[tuple[str, float], ...] = ()
+    pauses: tuple[Pause, ...] = ()
+    role_intents: dict[str, str] = field(default_factory=dict)
     paused_from: dict[str, int] = field(default_factory=dict)
     paused_ns: dict[str, int] = field(default_factory=dict)
 
@@ -62,6 +63,8 @@ class Schedule:
                 self.pending[who] = stamp
             elif event["event"] in ("ended", "rejected", "interrupted"):
                 self.pending.pop(who)
+        if event.get("kind") == "role" and event.get("event") in ("applied", "rejected", "ended"):
+            self.role_intents.pop(who, None)
         if event.get("kind") == "goal" and event.get("event") in ("nav_terminal", "rejected"):
             if event.get("detail") not in ("canceled", "superseded"):
                 self.goals.pop(who, None)
@@ -89,10 +92,11 @@ class Schedule:
                 if active.get(name, 0) > self.conf.answer_delay * NS:
                     actions.append(self.action(name, "call_out", now, min(deadline, now + NS), "closed-form cue at stationary listen"))
             window = max(active.values(), default=0)
-            for worker, seconds in self.pauses:
-                length = min(window, int(seconds * NS), remaining)
-                if length > NS // 10:
-                    actions.append(self.action(worker, "pause", now, min(deadline, now + length), "positive marginal listening gain", duration_ns=length))
+            for pause in self.pauses:
+                delay = int(pause.start * NS)
+                close = min(window, int(pause.end * NS), remaining)
+                if close - delay > NS // 10:
+                    actions.append(self.action(pause.worker, "pause", now + delay, now + close, "pause aligned to predicted call or cue answer", duration_ns=close - delay))
             self.pauses, self.cues = (), ()
             return actions, None
         if self.last >= 0 and now - self.last < NS:
@@ -130,7 +134,17 @@ class Schedule:
         if self.pending:
             diagnostics["reason"] = "listen_in_progress"
             return [], diagnostics
+        assigned = {stop.robot for stop in decision.stops}
+        staging = sorted((min((nav[robot.name][idx] for xy in geometry.doors.values() if (idx := geometry.index(xy)) >= 0), default=np.inf), robot.role != "listener", robot.name) for robot in listeners if robot.name not in assigned)
+        assigned.update(name for _, _, name in staging[: max(0, len(listeners) - 1 - len(assigned))])
+        roles = {robot.name: "listener" if robot.name in assigned else "searcher" for robot in listeners}
+        diagnostics["roles"] = roles
         actions = []
+        for robot in listeners:
+            role = roles[robot.name]
+            if robot.role != role and robot.name not in self.role_intents:
+                self.role_intents[robot.name] = role
+                actions.append(self.action(robot.name, "role", now, min(deadline, now + 2 * NS), "maintain a searcher while listeners stage at openings", role=role))
         for stop in decision.stops:
             length = int(stop.dwell * NS)
             self.pending[stop.robot] = None
@@ -138,17 +152,17 @@ class Schedule:
             actions.append(self.action(stop.robot, "listen", now, min(deadline, now + length + 3 * NS), f"positive marginal gain at {stop.door}", duration_ns=length))
         self.cues = tuple(stop.robot for stop in decision.stops if stop.cue)
         self.pauses = decision.pauses
-        if actions:
+        if decision.stops:
             diagnostics["reason"] = "positive_stop_gain"
             return actions, diagnostics
         diagnostics["reason"] = "drive_or_observed_frontier"
         if remaining <= NS:
-            return [], diagnostics
+            return actions, diagnostics
         claims = list(self.goals.values())
         for robot in listeners:
-            if not robot.ready or robot.name in self.goals or robot.role != "searcher":
+            if not robot.ready or robot.name in self.goals:
                 continue
-            target = self._target(geometry, nav[robot.name], robot, claims, decision)
+            target = self._target(geometry, nav[robot.name], robot, claims, decision, stage=roles[robot.name] == "listener")
             if target is None:
                 continue
             self.goals[robot.name] = target
@@ -158,16 +172,17 @@ class Schedule:
             actions.append(self.action(robot.name, "goal", now, min(deadline, now + 3 * NS), "observed frontier or ranked room", target=[*target, yaw]))
         return actions, diagnostics
 
-    def _target(self, geometry: ObservedRooms, lengths: np.ndarray, robot: Listener, claims: list[XY], decision: Decision) -> XY | None:
+    def _target(self, geometry: ObservedRooms, lengths: np.ndarray, robot: Listener, claims: list[XY], decision: Decision, *, stage: bool) -> XY | None:
         points = geometry.graph.positions
         valid = np.isfinite(lengths) & (lengths >= 0.55) & (geometry.clearance >= self.conf.clearance)
         for point in (*claims, *self.recent.get(robot.name, [])[-12:]):
             valid &= np.linalg.norm(points - point, axis=1) >= 0.55
         # A known doorway can be a staging goal, then the next decision scores a stop at arrival.
-        for xy in sorted(geometry.doors.values(), key=lambda dst: (math.dist(dst, robot.xy), dst)):
-            index = geometry.index(xy)
-            if index >= 0 and valid[index]:
-                return xy
+        if stage:
+            for xy in sorted(geometry.doors.values(), key=lambda dst: (math.dist(dst, robot.xy), dst)):
+                index = geometry.index(xy)
+                if index >= 0 and valid[index]:
+                    return xy
         if np.any(valid & geometry.frontier):
             index = int(np.argmin(np.where(valid & geometry.frontier, lengths, np.inf)))
             return float(points[index, 0]), float(points[index, 1])

@@ -571,7 +571,9 @@ caller emission level is set by Auditory. The worker position comes from
 the bound worker's fleet transform and its working state comes from audio ACKs.
 
 The policy scores 2, 4 and 6 second windows on the same six second horizon
-and adds stops and then worker pauses by positive marginal gain. Candidate
+and adds stops and then worker pauses by positive marginal gain. It keeps a
+searcher available while other robots stage at observed openings. Worker
+pauses cover the predicted call or cue answer within the listen window. Candidate
 rows, room order, map revisions and dropout flags appear as
 `closed_form_decision` events in the normal team trace. At episode end,
 `closed_form_budget` reports worker-seconds measured from actual
