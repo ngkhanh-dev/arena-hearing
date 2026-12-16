@@ -7,6 +7,7 @@ from arena_hearing.closed_form import Detection, Listener, Pause, Room, Settings
 from arena_hearing.doorway_belief import UNKNOWN, RouteField
 from arena_hearing.observed_rooms import Grid, ObservedRooms, fuse
 from arena_hearing.online_schedule import Schedule
+from arena_hearing.team_schedule import NS, Executor, Robot
 
 
 def room_map() -> ObservedRooms:
@@ -115,7 +116,7 @@ def test_greedy_selects_a_positive_stop_then_a_positive_worker_pause() -> None:
     distances[geo.index(xy)] = 0.5
     result = decide(geo, belief, 0, 0.0, 30.0, (robot,), (worker,), {"a": distances})
     assert len(result.stops) == 1 and result.stops[0].door == door
-    assert result.pauses == (Pause("worker", result.stops[0].due, min(result.stops[0].dwell, result.stops[0].due + conf.call_window)),)
+    assert result.pauses == (Pause("worker", result.stops[0].due, min(result.stops[0].dwell, result.stops[0].due + conf.call_window), ("a",)),)
     selected = [row for row in result.scores if row["selected"]]
     assert [row["kind"] for row in selected] == ["listen", "pause"]
     assert all(float(row["gain_s"]) > 0.0 for row in selected)
@@ -137,7 +138,7 @@ def test_silence_uses_only_the_valid_stationary_subinterval() -> None:
     for belief in (a, b):
         belief.set_graph(geo.graph)
         belief.update(10.0, (), (), ())
-    listener = Listener("a", (1.125, 1.625), True, True, silence_since=10.75)
+    listener = Listener("a", (1.125, 1.625), True, True, silence_coverage=(10.75, 11.0))
     a.update(11.0, (listener,), (), ())
     b.update(11.0, (Listener("a", listener.xy, True, False),), (), ())
     nearby = geo.index(listener.xy)
@@ -148,13 +149,14 @@ def test_policy_issues_cue_and_worker_pause_after_the_executor_confirms_stationa
     policy = Schedule(1, 0, Settings(), 0.25, 50)
     duration = 4_000_000_000
     policy.pending = {"jackal": None}
-    policy.dwell_targets = {"jackal": duration}
+    listen = policy.action("jackal", "listen", 200_000_000, 6 * NS, "test", duration_ns=duration)
+    policy.listen_actions = {"jackal": listen}
     policy.cues = ("jackal",)
-    policy.pauses = (Pause("worker", 1.0, 3.0),)
+    policy.pauses = (Pause("worker", 1.0, 3.0, ("jackal",)),)
     robot = Listener("jackal", (1.0, 1.0), True, True)
     worker = Worker("worker", (2.0, 1.0), True)
     assert policy.step(100_000_000, 10_000_000_000, {}, (robot,), (worker,), ())[0] == []
-    policy.seen_event(dict(episode_id=1, sim_ns=200_000_000, actor="jackal", policy="closed_form", kind="listen", event="applied", detail="stationary"))
+    policy.seen_event(dict(episode_id=1, sim_ns=200_000_000, actor="jackal", action_id=listen.action_id, policy="closed_form", kind="listen", event="applied", detail="stationary"))
     actions, _ = policy.step(300_000_000, 10_000_000_000, {}, (robot,), (worker,), ())
     assert [(a.actor, a.kind) for a in actions] == [("jackal", "call_out"), ("worker", "pause")]
     assert actions[1].at_ns == 1_300_000_000
@@ -173,3 +175,89 @@ def test_replanning_keeps_a_searcher_and_deduplicates_pending_role_updates() -> 
     assert [(a.actor, a.role) for a in actions if a.kind == "role"] == [("jackal_1", "listener")]
     actions, _ = policy.step(2_000_000_000, 19_000_000_000, {"jackal_1": (1, grid)}, team, (), ())
     assert all(a.kind != "role" for a in actions)
+
+
+@pytest.mark.parametrize("coverage", [(10.0, 10.6), (10.4, 11.0), (10.2, 10.8), (9.8, 10.6)])
+def test_belief_charges_only_the_intersection_with_audio_coverage(coverage: tuple[float, float]) -> None:
+    geo = room_map()
+    observed, expected, missing = (TeamBelief(Settings()) for _ in range(3))
+    for belief in (observed, expected, missing):
+        belief.set_graph(geo.graph)
+        belief.update(10.0, (), (), ())
+    xy = (1.125, 1.625)
+    observed.update(11.0, (Listener("a", xy, True, True, silence_coverage=coverage),), (), ())
+    expected.update(10.6, (Listener("a", xy, True, True, silence_coverage=(10.0, 10.6)),), (), ())
+    missing.update(11.0, (Listener("a", xy, True, True, silence_coverage=(9.0, 10.0)),), (), ())
+    np.testing.assert_allclose(observed.log_mass, expected.log_mass)
+    np.testing.assert_allclose(missing.log_mass, -math.log(len(missing.log_mass)))
+
+
+class ListeningRun:
+    def __init__(self) -> None:
+        self.policy = Schedule(1, 0, Settings(), 0.25, 50)
+        self.trace: list[dict[str, object]] = []
+        self.wire: list[dict[str, object]] = []
+        self.executor = Executor({"jackal": Robot()}, frozenset({"worker"}), self._trace, lambda *_: False, lambda *_: False, self.wire.append, lambda *_: False, NS // 2, 0.02, 0.05)
+        self.executor.begin(1, 0, 0)
+        listen = self.policy.action("jackal", "listen", 200_000_000, 6 * NS, "test", duration_ns=4 * NS)
+        self.policy.pending = {"jackal": None}
+        self.policy.listen_actions = {"jackal": listen}
+        self.policy.pauses = (Pause("worker", 1.0, 3.0, ("jackal",)),)
+        assert self.executor.submit(listen)
+        self.tick(200_000_000)
+        self.step(300_000_000)
+        self.pause = next(iter(self.policy.guarded_pauses.values())).action
+
+    def _trace(self, event: dict[str, object]) -> None:
+        self.trace.append(event)
+        self.policy.seen_event(event)
+
+    def tick(self, now: int, speed: float = 0.0) -> None:
+        self.executor.robots["jackal"].velocity = (now, speed, 0.0)
+        self.executor.tick(now)
+
+    def step(self, now: int) -> None:
+        worker = Worker("worker", (2.0, 1.0), True)
+        robot = Listener("jackal", (1.0, 1.0), True, True)
+        actions, _ = self.policy.step(now, 10 * NS, {}, (robot,), (worker,), ())
+        for action in actions:
+            assert self.executor.submit(action, listening=self.policy.listening_for(action))
+
+
+@pytest.mark.parametrize("interrupt", [400_000_000, 1_300_000_000])
+def test_worker_pause_is_dropped_when_stationarity_is_lost_before_dispatch(interrupt: int) -> None:
+    run = ListeningRun()
+    run.tick(interrupt, speed=1.0)
+    if interrupt < run.pause.at_ns:
+        run.tick(run.pause.at_ns)  # A new stationary interval cannot validate the old pause.
+    assert run.wire == []
+    assert any(event["kind"] == "pause" and event["event"] == "rejected" and event["detail"] == "listen_window_lost" for event in run.trace)
+
+
+def test_worker_pause_is_dropped_when_the_listener_velocity_is_stale() -> None:
+    run = ListeningRun()
+    run.executor.tick(run.pause.at_ns)
+    assert run.wire == []
+    assert any(event["kind"] == "pause" and event["detail"] == "listen_window_lost" for event in run.trace)
+
+
+@pytest.mark.parametrize("source_proof", [False, True])
+def test_acknowledged_pause_is_resumed_once_when_the_listener_moves(source_proof: bool) -> None:
+    run = ListeningRun()
+    run.tick(run.pause.at_ns)
+    assert [command["operation"] for command in run.wire] == ["pause"]
+    run.tick(1_400_000_000, speed=1.0)
+    run.step(1_400_000_000)
+    assert [command["operation"] for command in run.wire] == ["pause"]
+    if source_proof:
+        ack = dict(event="worker_applied", episode_id=1, worker="worker", working=False, pause_ids=[run.pause.request_id], applied_ns=1_400_000_000)
+    else:
+        ack = dict(event="command_ack", episode_id=1, accepted=True, request_id=run.pause.request_id)
+    run.executor.audio_ack(ack, 1_500_000_000)
+    actions, _ = run.policy.step(1_500_000_000, 10 * NS, {}, (), (), ())
+    (resume,) = actions
+    assert resume.kind == "resume" and resume.pause_id == run.pause.request_id
+    assert run.executor.submit(resume)
+    run.tick(1_510_000_000, speed=1.0)
+    assert [command["operation"] for command in run.wire] == ["pause", "resume"]
+    assert not run.policy.step(1_520_000_000, 10 * NS, {}, (), (), ())[0]

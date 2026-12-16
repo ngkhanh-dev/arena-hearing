@@ -10,9 +10,17 @@ import numpy as np
 from arena_hearing.closed_form import Decision, Detection, Listener, Pause, Settings, TeamBelief, Worker, decide
 from arena_hearing.doorway_belief import XY
 from arena_hearing.observed_rooms import Grid, ObservedRooms, fuse
-from arena_hearing.team_schedule import NS, Action
+from arena_hearing.team_schedule import NS, Action, ListeningWindow
 
 POLICY = "closed_form"
+
+
+@dataclass
+class GuardedPause:
+    action: Action
+    windows: tuple[ListeningWindow, ...]
+    accepted: bool = False
+    interrupted: bool = False
 
 
 @dataclass
@@ -31,7 +39,8 @@ class Schedule:
     goals: dict[str, XY] = field(default_factory=dict)
     recent: dict[str, list[XY]] = field(default_factory=dict)
     pending: dict[str, int | None] = field(default_factory=dict)
-    dwell_targets: dict[str, int] = field(default_factory=dict)
+    listen_actions: dict[str, Action] = field(default_factory=dict)
+    guarded_pauses: dict[str, GuardedPause] = field(default_factory=dict)
     cues: tuple[str, ...] = ()
     pauses: tuple[Pause, ...] = ()
     role_intents: dict[str, str] = field(default_factory=dict)
@@ -54,15 +63,29 @@ class Schedule:
         if event.get("event") == "worker_applied":
             if event.get("working") is False:
                 self.paused_from.setdefault(who, stamp)
+                ids = event.get("pause_ids")
+                if isinstance(ids, list):
+                    for request in self.guarded_pauses.values():
+                        if request.action.actor == who and request.action.request_id in ids:
+                            request.accepted = True
             elif who in self.paused_from:
                 self.paused_ns[who] = self.paused_ns.get(who, 0) + max(0, stamp - self.paused_from.pop(who))
         if event.get("policy") != POLICY:
             return
-        if event.get("kind") == "listen" and who in self.pending:
+        action_id = event.get("action_id")
+        if event.get("kind") == "pause" and isinstance(action_id, str) and (pause := self.guarded_pauses.get(action_id)) is not None:
+            if event["event"] in ("acknowledged", "applied"):
+                pause.accepted = True
+            elif event["event"] == "interrupted" and event.get("detail") == "listen_window_lost":
+                pause.interrupted = True
+            elif event["event"] in ("rejected", "ended"):
+                self.guarded_pauses.pop(action_id)
+        if event.get("kind") == "listen" and who in self.pending and action_id == self.listen_actions[who].action_id:
             if event.get("detail") == "stationary":
                 self.pending[who] = stamp
             elif event["event"] in ("ended", "rejected", "interrupted"):
                 self.pending.pop(who)
+                self.listen_actions.pop(who)
         if event.get("kind") == "role" and event.get("event") in ("applied", "rejected", "ended"):
             self.role_intents.pop(who, None)
         if event.get("kind") == "goal" and event.get("event") in ("nav_terminal", "rejected"):
@@ -73,6 +96,21 @@ class Schedule:
         names = self.paused_ns.keys() | self.paused_from.keys()
         return {name: (self.paused_ns.get(name, 0) + max(0, now - self.paused_from.get(name, now))) / NS for name in sorted(names)}
 
+    def listening_for(self, action: Action) -> tuple[ListeningWindow, ...]:
+        pause = self.guarded_pauses.get(action.action_id)
+        return pause.windows if pause is not None else ()
+
+    def _resume_interrupted(self, now: int, deadline: int) -> list[Action]:
+        actions = []
+        for key, pause in list(self.guarded_pauses.items()):
+            end = min(deadline, pause.action.expires_ns)
+            if now >= end:
+                del self.guarded_pauses[key]
+            elif pause.interrupted and pause.accepted:
+                actions.append(self.action(pause.action.actor, "resume", now, end, "worker pause lost its listening window", pause_id=pause.action.request_id))
+                del self.guarded_pauses[key]
+        return actions
+
     def step(
         self,
         now: int,
@@ -82,25 +120,29 @@ class Schedule:
         workers: tuple[Worker, ...],
         detections: tuple[Detection, ...],
     ) -> tuple[list[Action], dict[str, object] | None]:
-        if remaining <= 0 or not listeners:
+        if remaining <= 0:
             return [], None
         deadline = now + remaining
+        actions = self._resume_interrupted(now, deadline)
+        if not listeners:
+            return actions, None
         if self.pending and all(stamp is not None for stamp in self.pending.values()) and (self.pauses or self.cues):
-            actions = []
-            active = {name: (stamp + self.dwell_targets[name] - now) for name, stamp in self.pending.items() if stamp is not None}
+            active = {name: ListeningWindow(self.listen_actions[name], stamp) for name, stamp in self.pending.items() if stamp is not None}
             for name in self.cues:
-                if active.get(name, 0) > self.conf.answer_delay * NS:
+                if name in active and active[name].end_ns - now > self.conf.answer_delay * NS:
                     actions.append(self.action(name, "call_out", now, min(deadline, now + NS), "closed-form cue at stationary listen"))
-            window = max(active.values(), default=0)
             for pause in self.pauses:
-                delay = int(pause.start * NS)
-                close = min(window, int(pause.end * NS), remaining)
-                if close - delay > NS // 10:
-                    actions.append(self.action(pause.worker, "pause", now + delay, now + close, "pause aligned to predicted call or cue answer", duration_ns=close - delay))
+                start = now + int(pause.start * NS)
+                windows = tuple(active[name] for name in pause.listeners if name in active)
+                end = min(deadline, now + int(pause.end * NS), max((window.end_ns for window in windows), default=now))
+                if end - start > NS // 10:
+                    action = self.action(pause.worker, "pause", start, end, "pause aligned to predicted call or cue answer", duration_ns=end - start)
+                    self.guarded_pauses[action.action_id] = GuardedPause(action, windows)
+                    actions.append(action)
             self.pauses, self.cues = (), ()
             return actions, None
         if self.last >= 0 and now - self.last < NS:
-            return [], None
+            return actions, None
         self.last = now
         revisions = tuple(sorted((name, revision) for name, (revision, _) in maps.items()))
         if revisions != self.revisions or self.geometry is None:
@@ -114,7 +156,7 @@ class Schedule:
                 self.geometry = None
         geometry = self.geometry
         if geometry is None:
-            return [], None
+            return actions, None
         nav = {r.name: geometry.distances(r.xy) for r in listeners}
         missing = self.belief.update(now / NS, listeners, workers, detections)
         decision = decide(geometry, self.belief, self.found, now / NS, remaining / NS, listeners, workers, nav) if not self.pending else Decision((), (), (), ())
@@ -133,13 +175,12 @@ class Schedule:
         )
         if self.pending:
             diagnostics["reason"] = "listen_in_progress"
-            return [], diagnostics
+            return actions, diagnostics
         assigned = {stop.robot for stop in decision.stops}
         staging = sorted((min((nav[robot.name][idx] for xy in geometry.doors.values() if (idx := geometry.index(xy)) >= 0), default=np.inf), robot.role != "listener", robot.name) for robot in listeners if robot.name not in assigned)
         assigned.update(name for _, _, name in staging[: max(0, len(listeners) - 1 - len(assigned))])
         roles = {robot.name: "listener" if robot.name in assigned else "searcher" for robot in listeners}
         diagnostics["roles"] = roles
-        actions = []
         for robot in listeners:
             role = roles[robot.name]
             if robot.role != role and robot.name not in self.role_intents:
@@ -148,8 +189,9 @@ class Schedule:
         for stop in decision.stops:
             length = int(stop.dwell * NS)
             self.pending[stop.robot] = None
-            self.dwell_targets[stop.robot] = length
-            actions.append(self.action(stop.robot, "listen", now, min(deadline, now + length + 3 * NS), f"positive marginal gain at {stop.door}", duration_ns=length))
+            action = self.action(stop.robot, "listen", now, min(deadline, now + length + 3 * NS), f"positive marginal gain at {stop.door}", duration_ns=length)
+            self.listen_actions[stop.robot] = action
+            actions.append(action)
         self.cues = tuple(stop.robot for stop in decision.stops if stop.cue)
         self.pauses = decision.pauses
         if decision.stops:

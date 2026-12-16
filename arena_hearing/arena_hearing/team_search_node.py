@@ -421,8 +421,8 @@ class TeamSearchNode(ArenaMixinNode):
                     audio = span is not None and now-self._executor.fresh_ns <= span[1] <= now+self._executor.fresh_ns
                     still = vel[1] <= self._executor.still_mps and vel[2] <= self._executor.still_radps
                     ready = robot.listen is None and topics.client.server_is_ready()
-                    silence_since = max(span[0], topics.still_from_ns)/NS if span is not None and topics.still_from_ns is not None else None
-                    listeners.append(Listener(name, (pose[0], pose[1]), still, audio, ready, robot.role, silence_since))
+                    coverage = (max(span[0], topics.still_from_ns) / NS, span[1] / NS) if span is not None and topics.still_from_ns is not None else None
+                    listeners.append(Listener(name, (pose[0], pose[1]), still, audio, ready, robot.role, coverage))
                 for row in heard:
                     xy, bearing, stamp = row["xy"], row["bearing_rad"], row["stamp_ns"]
                     if isinstance(xy, list) and isinstance(bearing, (float, int)) and type(stamp) is int and now-stamp <= NS:
@@ -444,7 +444,7 @@ class TeamSearchNode(ArenaMixinNode):
             if decision is not None:
                 self._publish_trace(decision)
             for action in actions:
-                self._executor.submit(action)
+                self._executor.submit(action, listening=self._schedule.listening_for(action))
             if self._schedule.geometry is not None:
                 mass = self._schedule.belief.intensity(self._schedule.found)
                 observation["room_mass"] = self._schedule.geometry.graph.room_mass(np.log(np.maximum(mass, 1e-300)))

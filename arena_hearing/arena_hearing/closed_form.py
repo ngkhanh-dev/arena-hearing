@@ -51,7 +51,7 @@ class Listener:
     audio: bool
     ready: bool = True
     role: str = "searcher"
-    silence_since: float | None = None
+    silence_coverage: tuple[float, float] | None = None
 
 
 @dataclass(frozen=True)
@@ -125,12 +125,15 @@ class TeamBelief:
         for listener in listeners:
             if not listener.audio or elapsed > 1.5:
                 dropouts.append(listener.name)
-            elif listener.stationary and listener.name not in heard and elapsed > 0.0:
+            elif listener.stationary and listener.name not in heard and listener.silence_coverage is not None:
+                start, end = listener.silence_coverage
+                covered = min(now, end) - max(previous, start)
+                if covered <= 0.0:
+                    continue
                 field, _ = graph.routes(listener.xy, self.conf.door_loss_db)
                 p = probability(margin(field, listener.xy, False, workers, frozenset(), self.conf), False, self.conf)
                 p[-1] = 0.0
-                covered = min(now, max(previous, listener.silence_since if listener.silence_since is not None else now))
-                self.log_mass -= p * (now - covered) / self.period
+                self.log_mass -= p * covered / self.period
         self.log_mass -= cast(float, logsumexp(self.log_mass))
         return dropouts
 
@@ -181,6 +184,7 @@ class Pause:
     worker: str
     start: float
     end: float
+    listeners: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -289,7 +293,8 @@ def decide(
         best_pause, gain, best_row = None, 1e-9, None
         for worker in workers_left:
             for start, end in sorted({(item.due, min(item.dwell, item.due + conf.call_window)) for item in chosen}):
-                pause = Pause(worker, start, end)
+                listeners_covering_pause = tuple(sorted(stop.robot for stop in chosen if stop.due <= start and stop.dwell >= end))
+                pause = Pause(worker, start, end, listeners_covering_pause)
                 v, c, u = score(chosen, (*pauses, pause))
                 pause_row: dict[str, object] = dict(kind="pause", actor=worker, due_s=start, dwell_s=end - start, value_s=v, cost_s=c, gain_s=u - base, selected=False, reason="nonpositive_gain" if u - base <= 1e-9 else "lower_marginal_gain")
                 scores.append(pause_row)

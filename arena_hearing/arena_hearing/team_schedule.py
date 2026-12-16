@@ -91,6 +91,16 @@ class Robot:
     navigation: str = "idle"
 
 
+@dataclass(frozen=True)
+class ListeningWindow:
+    action: Action
+    start_ns: int
+
+    @property
+    def end_ns(self) -> int:
+        return min(self.action.expires_ns, self.start_ns + self.action.duration_ns)
+
+
 @dataclass
 class AudioRequest:
     action: Action
@@ -99,6 +109,9 @@ class AudioRequest:
     accepted: bool | None = None
     scheduled_ns: int | None = None
     applied_ns: int | None = None
+    listening: tuple[ListeningWindow, ...] = ()
+    sent: bool = False
+    listen_lost: bool = False
 
 
 @dataclass
@@ -118,6 +131,7 @@ class Executor:
     start_ns: int = field(init=False, default=0)
     now_ns: int = field(init=False, default=0)
     _queue: list[Action] = field(init=False, default_factory=list)
+    _listening: dict[tuple[str, str], tuple[ListeningWindow, ...]] = field(init=False, default_factory=dict)
     _seen: set[tuple[str, int]] = field(init=False, default_factory=set)
     _ids: set[tuple[str, str]] = field(init=False, default_factory=set)
     _audio: dict[str, AudioRequest] = field(init=False, default_factory=dict)
@@ -144,6 +158,7 @@ class Executor:
             self._event(request.action, "ended", "episode_closed")
         self.episode_id = None
         self._queue.clear()
+        self._listening.clear()
         self._seen.clear()
         self._ids.clear()
         self._audio.clear()
@@ -167,7 +182,7 @@ class Executor:
     def valid_stamp(self, stamp: int, now: int) -> bool:
         return self.episode_id is not None and self.start_ns <= stamp <= now
 
-    def submit(self, action: Action) -> bool:
+    def submit(self, action: Action, *, listening: tuple[ListeningWindow, ...] = ()) -> bool:
         if action.episode_id != self.episode_id or action.at_ns < self.start_ns:
             self._event(action, "rejected", "stale_episode")
             return False
@@ -178,6 +193,8 @@ class Executor:
         self._seen.add(seq)
         self._ids.add(ident)
         self._queue.append(action)
+        if listening:
+            self._listening[ident] = listening
         return True
 
     def tick(self, now_ns: int) -> None:
@@ -185,7 +202,7 @@ class Executor:
         due = sorted((action for action in self._queue if action.at_ns <= now_ns), key=lambda a: (a.at_ns, a.actor, a.action_id, a.policy, a.sequence))
         self._queue[:] = [action for action in self._queue if action.at_ns > now_ns]
         for action in due:
-            self._dispatch(action)
+            self._dispatch(action, self._listening.pop((action.policy, action.action_id), ()))
         for name, robot in sorted(self.robots.items()):
             self._move(name, robot)
         self._roles()
@@ -194,11 +211,19 @@ class Executor:
                 if request.accepted is None:
                     self._event(request.action, "rejected", "audio_ack_timeout")
                 del self._audio[ident]
-            elif request.accepted is None and now_ns >= request.next_ns:
+            elif request.accepted is not False and not request.listen_lost and request.listening and not any(self._supports_pause(window, request.action) for window in request.listening):
+                if request.sent:
+                    request.listen_lost = True
+                    self._event(request.action, "interrupted", "listen_window_lost")
+                else:
+                    self._event(request.action, "rejected", "listen_window_lost")
+                    del self._audio[ident]
+            elif request.accepted is None and not request.listen_lost and now_ns >= request.next_ns:
                 request.next_ns = now_ns + self.retry_ns
+                request.sent = True
                 self.audio(request.wire)
 
-    def _dispatch(self, action: Action) -> None:
+    def _dispatch(self, action: Action, listening: tuple[ListeningWindow, ...]) -> None:
         name = action.actor
         self._event(action, "requested", "policy_action")
         if self.now_ns >= action.expires_ns:
@@ -213,7 +238,7 @@ class Executor:
                 wire["duration_ns"] = action.duration_ns
             if action.kind == "resume":
                 wire["pause_id"] = action.pause_id
-            self._audio[action.request_id] = AudioRequest(action, wire, self.now_ns)
+            self._audio[action.request_id] = AudioRequest(action, wire, self.now_ns, listening=listening)
         elif action.kind == "role":
             self._role_queue.append(action)
         elif action.kind == "noop":
@@ -249,10 +274,20 @@ class Executor:
             robot.slot = GoalSlot(self._token, goal)
             robot.navigation = "sending"
 
-    def _listen(self, name: str, robot: Robot, listen: Action) -> None:
+    def _stationary(self, robot: Robot) -> bool:
         velocity = robot.velocity
-        still = robot.slot is None and velocity is not None and max(robot.brake_ns, self.now_ns - self.fresh_ns) <= velocity[0] <= self.now_ns and velocity[1] <= self.still_mps and velocity[2] <= self.still_radps
-        if still:
+        return robot.slot is None and velocity is not None and max(robot.brake_ns, self.now_ns - self.fresh_ns) <= velocity[0] <= self.now_ns and velocity[1] <= self.still_mps and velocity[2] <= self.still_radps
+
+    def _supports_pause(self, window: ListeningWindow, pause: Action) -> bool:
+        robot = self.robots.get(window.action.actor)
+        return (
+            robot is not None and robot.available and robot.listen is window.action
+            and robot.still_since == window.start_ns and self._stationary(robot)
+            and self.now_ns < window.end_ns and pause.at_ns + pause.duration_ns <= window.end_ns
+        )
+
+    def _listen(self, name: str, robot: Robot, listen: Action) -> None:
+        if self._stationary(robot):
             if robot.still_since is None:
                 robot.still_since = self.now_ns
             if not robot.listen_started and self.now_ns < listen.expires_ns:

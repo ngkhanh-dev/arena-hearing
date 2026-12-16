@@ -6,6 +6,7 @@ import asyncio
 import json
 import time
 from collections.abc import Callable
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -26,6 +27,7 @@ from rclpy.time import Time
 from rosgraph_msgs.msg import Clock
 from std_msgs.msg import Bool, String
 
+from arena_hearing.closed_form import Listener
 from arena_hearing.team_schedule import NS
 from arena_hearing.team_search_node import TeamSearchNode
 
@@ -172,3 +174,40 @@ def test_team_startup_stationary_listen_audio_and_reset(loop: asyncio.AbstractEv
         node.destroy_node()
         server.destroy()
         peer.destroy_node()
+
+
+def test_closed_form_adapter_carries_both_ends_of_audio_coverage(loop: asyncio.AbstractEventLoop) -> None:
+    class Scoped(ArenaMixinNode):
+        def __init__(self, name: str) -> None:
+            super().__init__(name, namespace=f"/coverage_{uuid4().hex[:8]}", parameter_overrides=[Parameter("team.policy", value="closed_form"), Parameter("hearing.frontend", value="call")])
+
+    class Team(TeamSearchNode, Scoped):
+        pass
+
+    async def build() -> Team:
+        return Team()
+
+    node = loop.run_until_complete(build())
+    received: list[Listener] = []
+
+    def capture(now: int, remaining: int, maps: dict, listeners: tuple[Listener, ...], workers: tuple, bearings: tuple) -> tuple[list, None]:
+        received.extend(listeners)
+        return [], None
+
+    try:
+        now = 11 * NS
+        node._now = lambda: now
+        node._transform = lambda *_: (1.125, 1.625, 0.0, now)
+        node._executor.begin(1, 9 * NS, now)
+        node._executor.robots["jackal_1"].velocity = (now, 0.0, 0.0)
+        topics = node._topics["jackal_1"]
+        topics.binding = SimpleNamespace(base_frame="base")
+        topics.still_from_ns = 10_200_000_000
+        node._schedule = SimpleNamespace(step=capture, geometry=None)
+        node._closed_form_audio("jackal_1", String(data=json.dumps([10 * NS, 10_600_000_000])))
+        node._tick()
+        listener, = received
+        assert listener.audio and listener.stationary
+        assert listener.silence_coverage == (10.2, 10.6)
+    finally:
+        node.destroy_node()
