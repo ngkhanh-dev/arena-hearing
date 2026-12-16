@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import json
 import math
 from collections import deque
 from pathlib import Path
@@ -20,10 +21,11 @@ from builtin_interfaces.msg import Time as TimeMsg
 from rclpy.publisher import Publisher
 from rclpy.subscription import Subscription
 from rclpy.time import Time
+from std_msgs.msg import String
 
 from arena_hearing.belief_node import yaw_from_quat
 from arena_hearing.call import SAMPLE_RATE_HZ, BlockStream, Calibration, Detector, Onset, default_calibration, load_calibration
-from arena_hearing.constants import detections, hearing_heartbeat
+from arena_hearing.constants import call_coverage, detections, hearing_heartbeat
 from arena_hearing.doa import frame_positions
 from arena_hearing.fleet import HEARTBEAT_TYPE, REFUSAL_LOG_EVERY, FleetRobots, heartbeat
 from arena_hearing.params import Configuration, Frontend
@@ -45,6 +47,8 @@ class _Robot:
     binding: RobotBinding
     pub: Publisher
     tick_pub: ClockEcho[LockstepHeartbeat]
+    coverage_pub: Publisher
+    coverage_ns: tuple[int, int] | None = None
     sub: Subscription = attrs.field(init=False)
     motor_sub: Subscription = attrs.field(init=False)
     layout: tuple[int, int, tuple[Vec3, ...], float] | None = None
@@ -85,6 +89,7 @@ class CallFrontendNode(ArenaMixinNode):
         robot = _Robot(
             binding=binding,
             pub=self.create_publisher(SoundDetection, f"{self._tg}/{detections(binding.name, Frontend.CALL)}", qos.reliable(50)),
+            coverage_pub=self.create_publisher(String, f"{self._tg}/{call_coverage(binding.name)}", qos.reliable(10)),
             tick_pub=ClockEcho(self, self.create_publisher(LockstepHeartbeat, f"{self._tg}/{hearing_heartbeat(binding.name)}", qos.reliable(10))),
         )
         robot.sub = self.create_subscription(AudioFrame, f"{self._tg}/{array_stream(binding.name, ArrayStream.RAW)}", functools.partial(self._cb_audio, robot), self._audio_qos)
@@ -96,6 +101,7 @@ class CallFrontendNode(ArenaMixinNode):
         self.destroy_subscription(robot.sub)
         self.destroy_subscription(robot.motor_sub)
         self.destroy_publisher(robot.pub)
+        self.destroy_publisher(robot.coverage_pub)
         robot.tick_pub.close()
         self.destroy_publisher(robot.tick_pub.publisher)
 
@@ -151,7 +157,9 @@ class CallFrontendNode(ArenaMixinNode):
     def _cb_audio(self, robot: _Robot, msg: AudioFrame) -> None:
         fs, ch, n = int(msg.sample_rate), int(msg.channel_count), int(msg.frame_count)
         data = np.asarray(msg.data, dtype=np.float32)
-        if fs <= 0 or data.size != ch * n:
+        if fs <= 0 or ch <= 0 or n <= 0 or data.size != ch * n or not np.isfinite(data).all():
+            robot.coverage_ns = None
+            robot.coverage_pub.publish(String(data="null"))
             robot.bad_frames += 1
             return
         robot.frame_id = msg.header.frame_id
@@ -159,6 +167,7 @@ class CallFrontendNode(ArenaMixinNode):
         layout = (fs, ch, frame_positions(msg), float(msg.sensitivity_dbfs_at_94_dbspl))
         if layout != robot.layout:
             robot.layout, robot.refused = layout, 0
+            robot.coverage_ns = None
             try:
                 robot.pipeline, robot.refusal = self._pipeline(*layout), ""
                 self.get_logger().info(f"call_frontend {robot.binding.name}: {ch} microphones at {fs} Hz")
@@ -166,6 +175,7 @@ class CallFrontendNode(ArenaMixinNode):
                 robot.pipeline, robot.refusal = None, str(exc)
         pipe = robot.pipeline
         if pipe is None:
+            robot.coverage_pub.publish(String(data="null"))
             robot.refused += 1
             if robot.refused % REFUSAL_LOG_EVERY == 1:
                 self.get_logger().error(f"call_frontend {robot.binding.name}: {robot.refusal}, {robot.refused} frames refused")
@@ -176,6 +186,11 @@ class CallFrontendNode(ArenaMixinNode):
         for block_ns, chunk in pipe.raw.push(stamp_ns, block):
             for onset in pipe.detector.push(block_ns, chunk, robot.moving, robot.yaw):
                 self._publish(robot, pipe, onset)
+        end_ns = stamp_ns+n*NS_PER_S//fs
+        previous = robot.coverage_ns
+        start_ns = previous[0] if previous is not None and abs(stamp_ns-previous[1]) <= NS_PER_S//fs+1 else stamp_ns
+        robot.coverage_ns = (start_ns, end_ns)
+        robot.coverage_pub.publish(String(data=json.dumps(robot.coverage_ns)))
         robot.tick_pub.publish(heartbeat(pipe.raw.end_ns, robot.frame_id))
 
     def _publish(self, robot: _Robot, pipe: _Pipeline, onset: Onset) -> None:

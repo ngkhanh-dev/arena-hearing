@@ -544,3 +544,36 @@ when the window ends. The executor clears actions and observations on episode
 reset and holds a canceled goal's slot until it receives a terminal result.
 Policies and room belief estimators use the observation topics to supply their
 own decisions and may replace each other without changing the executor.
+
+### Closed-form reference schedule
+
+The installed `config/usar/closed_form.contest.yaml` runs the reference
+policy with the team executor. Register the YAML as a contest and select it
+with the Plan 02 `usar_compared_tune` suite. Pass the matching Plan 03 fixture
+through `auditory.usar.fixture` and select the simulator, for example
+`sim:=flatsim`. For a direct Arena launch, enable
+`robot.hearing.team.enabled:=true` and
+`robot.hearing.team.policy:=closed_form` with the call frontend and SLAM.
+
+The policy fuses observed occupancy into a shared 0.2 m lattice, using walls
+for conflicting observations. It detects door-sized openings in SLAM,
+routes acoustic evidence through the openings, and maintains a team
+intensity over free cells and an unknown state. It uses the frontend
+valid coverage to qualify stationary intervals for negative evidence. The judge's
+public found count reduces total intensity. A spatial confirmation mask
+would require a public confirmation location from the judge.
+
+Tune the physical priors under `robot.hearing.team.closed_form.*`. The
+defaults are integration settings, including 60 dB caller prior, 75 dB worker
+reference, 8 dB per doorway, 0.5 m/s cruise speed and a 0.25 s/s paused-work
+cost. They should be kept fixed across matched contestants. The fixture
+caller emission level is set by Auditory. The worker position comes from
+the bound worker's fleet transform and its working state comes from audio ACKs.
+
+The policy scores 2, 4 and 6 second windows on the same six second horizon
+and adds stops and then worker pauses by positive marginal gain. Candidate
+rows, room order, map revisions and dropout flags appear as
+`closed_form_decision` events in the normal team trace. At episode end,
+`closed_form_budget` reports worker-seconds measured from actual
+`worker_applied` transitions, including an interval clipped at termination
+when the worker is still paused.

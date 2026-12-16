@@ -1,0 +1,179 @@
+"""Translate observed team state and closed-form decisions into executor actions."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from arena_hearing.closed_form import Decision, Detection, Listener, Settings, TeamBelief, Worker, decide
+from arena_hearing.doorway_belief import XY
+from arena_hearing.observed_rooms import Grid, ObservedRooms, fuse
+from arena_hearing.team_schedule import NS, Action
+
+POLICY = "closed_form"
+
+
+@dataclass
+class Schedule:
+    episode: int
+    start: int
+    conf: Settings
+    resolution: float
+    occupied: int
+    belief: TeamBelief = field(init=False)
+    geometry: ObservedRooms | None = None
+    found: int = 0
+    sequence: int = 0
+    last: int = -1
+    revisions: tuple[tuple[str, int], ...] = ()
+    goals: dict[str, XY] = field(default_factory=dict)
+    recent: dict[str, list[XY]] = field(default_factory=dict)
+    pending: dict[str, int | None] = field(default_factory=dict)
+    dwell_targets: dict[str, int] = field(default_factory=dict)
+    cues: tuple[str, ...] = ()
+    pauses: tuple[tuple[str, float], ...] = ()
+    paused_from: dict[str, int] = field(default_factory=dict)
+    paused_ns: dict[str, int] = field(default_factory=dict)
+
+    def __post_init__(self) -> None:
+        self.belief = TeamBelief(self.conf)
+
+    def action(self, actor: str, kind: str, now: int, expiry: int, reason: str, **fields: object) -> Action:
+        self.sequence += 1
+        return Action.parse(dict(episode_id=self.episode, sequence=self.sequence, action_id=f"{self.sequence:08d}", policy=POLICY, actor=actor, at_ns=now, expires_ns=expiry, kind=kind, reason=reason, **fields))
+
+    def seen_event(self, event: dict[str, object]) -> None:
+        if event.get("episode_id") != self.episode:
+            return
+        who, stamp = event.get("actor"), event.get("sim_ns")
+        if not isinstance(who, str) or type(stamp) is not int:
+            return
+        if event.get("event") == "worker_applied":
+            if event.get("working") is False:
+                self.paused_from.setdefault(who, stamp)
+            elif who in self.paused_from:
+                self.paused_ns[who] = self.paused_ns.get(who, 0) + max(0, stamp - self.paused_from.pop(who))
+        if event.get("policy") != POLICY:
+            return
+        if event.get("kind") == "listen" and who in self.pending:
+            if event.get("detail") == "stationary":
+                self.pending[who] = stamp
+            elif event["event"] in ("ended", "rejected", "interrupted"):
+                self.pending.pop(who)
+        if event.get("kind") == "goal" and event.get("event") in ("nav_terminal", "rejected"):
+            if event.get("detail") not in ("canceled", "superseded"):
+                self.goals.pop(who, None)
+
+    def budget(self, now: int) -> dict[str, float]:
+        names = self.paused_ns.keys() | self.paused_from.keys()
+        return {name: (self.paused_ns.get(name, 0) + max(0, now - self.paused_from.get(name, now))) / NS for name in sorted(names)}
+
+    def step(
+        self,
+        now: int,
+        remaining: int,
+        maps: dict[str, tuple[int, Grid]],
+        listeners: tuple[Listener, ...],
+        workers: tuple[Worker, ...],
+        detections: tuple[Detection, ...],
+    ) -> tuple[list[Action], dict[str, object] | None]:
+        if remaining <= 0 or not listeners:
+            return [], None
+        deadline = now + remaining
+        if self.pending and all(stamp is not None for stamp in self.pending.values()) and (self.pauses or self.cues):
+            actions = []
+            active = {name: (stamp + self.dwell_targets[name] - now) for name, stamp in self.pending.items() if stamp is not None}
+            for name in self.cues:
+                if active.get(name, 0) > self.conf.answer_delay * NS:
+                    actions.append(self.action(name, "call_out", now, min(deadline, now + NS), "closed-form cue at stationary listen"))
+            window = max(active.values(), default=0)
+            for worker, seconds in self.pauses:
+                length = min(window, int(seconds * NS), remaining)
+                if length > NS // 10:
+                    actions.append(self.action(worker, "pause", now, min(deadline, now + length), "positive marginal listening gain", duration_ns=length))
+            self.pauses, self.cues = (), ()
+            return actions, None
+        if self.last >= 0 and now - self.last < NS:
+            return [], None
+        self.last = now
+        revisions = tuple(sorted((name, revision) for name, (revision, _) in maps.items()))
+        if revisions != self.revisions or self.geometry is None:
+            self.revisions = revisions
+            joined = fuse(tuple(maps[name][1] for name, _ in revisions), self.resolution, self.occupied)
+            old = self.geometry
+            if joined is not None and (old is None or old.grid.origin != joined.origin or not np.array_equal(old.grid.data, joined.data)):
+                self.geometry = ObservedRooms(joined, old)
+                self.belief.set_graph(self.geometry.graph)
+            elif joined is None:
+                self.geometry = None
+        geometry = self.geometry
+        if geometry is None:
+            return [], None
+        nav = {r.name: geometry.distances(r.xy) for r in listeners}
+        missing = self.belief.update(now / NS, listeners, workers, detections)
+        decision = decide(geometry, self.belief, self.found, now / NS, remaining / NS, listeners, workers, nav) if not self.pending else Decision((), (), (), ())
+        diagnostics: dict[str, object] = dict(
+            event="closed_form_decision",
+            policy=POLICY,
+            episode_id=self.episode,
+            sim_ns=now,
+            remaining_callers=max(self.conf.caller_prior - self.found, 0),
+            period_s=self.belief.period,
+            room_mass=geometry.graph.room_mass(np.log(np.maximum(self.belief.intensity(self.found), 1e-300))),
+            rooms=[dict(room=row.name, mass=row.mass, distance_m=row.distance, savings_s=row.savings) for row in decision.rooms],
+            candidates=decision.scores,
+            audio_dropout=missing,
+            map_revisions=dict(revisions),
+        )
+        if self.pending:
+            diagnostics["reason"] = "listen_in_progress"
+            return [], diagnostics
+        actions = []
+        for stop in decision.stops:
+            length = int(stop.dwell * NS)
+            self.pending[stop.robot] = None
+            self.dwell_targets[stop.robot] = length
+            actions.append(self.action(stop.robot, "listen", now, min(deadline, now + length + 3 * NS), f"positive marginal gain at {stop.door}", duration_ns=length))
+        self.cues = tuple(stop.robot for stop in decision.stops if stop.cue)
+        self.pauses = decision.pauses
+        if actions:
+            diagnostics["reason"] = "positive_stop_gain"
+            return actions, diagnostics
+        diagnostics["reason"] = "drive_or_observed_frontier"
+        if remaining <= NS:
+            return [], diagnostics
+        claims = list(self.goals.values())
+        for robot in listeners:
+            if not robot.ready or robot.name in self.goals or robot.role != "searcher":
+                continue
+            target = self._target(geometry, nav[robot.name], robot, claims, decision)
+            if target is None:
+                continue
+            self.goals[robot.name] = target
+            self.recent.setdefault(robot.name, []).append(target)
+            claims.append(target)
+            yaw = math.atan2(target[1] - robot.xy[1], target[0] - robot.xy[0])
+            actions.append(self.action(robot.name, "goal", now, min(deadline, now + 3 * NS), "observed frontier or ranked room", target=[*target, yaw]))
+        return actions, diagnostics
+
+    def _target(self, geometry: ObservedRooms, lengths: np.ndarray, robot: Listener, claims: list[XY], decision: Decision) -> XY | None:
+        points = geometry.graph.positions
+        valid = np.isfinite(lengths) & (lengths >= 0.55) & (geometry.clearance >= self.conf.clearance)
+        for point in (*claims, *self.recent.get(robot.name, [])[-12:]):
+            valid &= np.linalg.norm(points - point, axis=1) >= 0.55
+        # A known doorway can be a staging goal, then the next decision scores a stop at arrival.
+        for xy in sorted(geometry.doors.values(), key=lambda dst: (math.dist(dst, robot.xy), dst)):
+            index = geometry.index(xy)
+            if index >= 0 and valid[index]:
+                return xy
+        if np.any(valid & geometry.frontier):
+            index = int(np.argmin(np.where(valid & geometry.frontier, lengths, np.inf)))
+            return float(points[index, 0]), float(points[index, 1])
+        for room in decision.rooms:
+            candidates = valid & (geometry.graph.room_names[:-1] == room.name)
+            if np.any(candidates):
+                index = int(np.argmax(np.where(candidates, self.belief.log_mass[:-1], -np.inf)))
+                return float(points[index, 0]), float(points[index, 1])
+        return None

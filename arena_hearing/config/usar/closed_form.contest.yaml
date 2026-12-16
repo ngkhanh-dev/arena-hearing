@@ -1,0 +1,10 @@
+- name: closed_form
+  mobile:
+    driver: nav2
+    mapping: slam
+  acoustics: arena
+  robot.hearing: call
+  robot.hearing.policy: belief
+  robot.hearing.belief.standalone.enabled: true
+  robot.hearing.team.enabled: true
+  robot.hearing.team.policy: closed_form

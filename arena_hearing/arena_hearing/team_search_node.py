@@ -8,6 +8,7 @@ import json
 import math
 from dataclasses import dataclass, field
 
+import numpy as np
 import tf2_ros
 from action_msgs.msg import GoalStatus
 from arena_rclpy_mixins import ArenaMixinNode, qos
@@ -29,8 +30,11 @@ from rclpy.task import Future
 from rclpy.time import Time
 from std_msgs.msg import Bool, String
 
-from arena_hearing.constants import MAP, NAVIGATE_TO_POSE, STATE_RESETTING, STATE_ROBOTS, TEAM_OBSERVATION, TEAM_TRACE, detections
-from arena_hearing.params import Configuration
+from arena_hearing.closed_form import Detection, Listener, Settings, Worker
+from arena_hearing.constants import MAP, NAVIGATE_TO_POSE, STATE_RESETTING, STATE_ROBOTS, TEAM_OBSERVATION, TEAM_TRACE, call_coverage, detections
+from arena_hearing.observed_rooms import Grid
+from arena_hearing.online_schedule import POLICY, Schedule
+from arena_hearing.params import Configuration, Frontend
 from arena_hearing.team_schedule import NS, Action, Executor, Robot
 
 
@@ -58,6 +62,9 @@ class _RobotTopics:
     pending_map: OccupancyGrid | None = None
     map_stamp: int | None = None
     map_revision: int = 0
+    observed: Grid | None = None
+    audio_ns: tuple[int, int] | None = None
+    still_from_ns: int | None = None
     detection_sequence: int = 0
     detections: dict[tuple[int, str], dict[str, object]] = field(default_factory=dict)
     pending_detections: dict[tuple[int, str], SoundDetection] = field(default_factory=dict)
@@ -72,6 +79,23 @@ class TeamSearchNode(ArenaMixinNode):
         self._frontend = config.Hearing.FRONTEND.value
         self._frame = config.Map.FRAME.value
         self._horizon = int(team.HORIZON_S.value * NS)
+        self._policy_name = team.POLICY.value
+        if self._policy_name not in ("external", POLICY):
+            raise ValueError(f"Unknown team.policy: {self._policy_name}")
+        if self._policy_name == POLICY and self._frontend is not Frontend.CALL:
+            raise ValueError("closed_form requires the call frontend and its valid audio coverage")
+        self._schedule: Schedule | None = None
+        self._worker_frames: dict[str, str] = {}
+        self._policy_resolution = team.CLOSED_FORM_RESOLUTION.value
+        self._occupied = config.Map.OCCUPIED_THRESHOLD.value
+        self._schedule_settings = Settings(
+            speed=team.CLOSED_FORM_SPEED.value, braking=team.CLOSED_FORM_BRAKING.value, pause_cost=team.CLOSED_FORM_PAUSE_COST.value,
+            call_db=team.CLOSED_FORM_CALL_DB.value, ambient_db=team.CLOSED_FORM_AMBIENT_DB.value, ego_db=team.CLOSED_FORM_EGO_DB.value,
+            worker_db=team.CLOSED_FORM_WORKER_DB.value, door_loss_db=team.CLOSED_FORM_DOOR_LOSS.value, midpoint_db=team.CLOSED_FORM_MIDPOINT.value,
+            width_db=team.CLOSED_FORM_WIDTH.value, moving_gate_db=team.CLOSED_FORM_MOVING_GATE.value, tau=team.CLOSED_FORM_TAU.value,
+            caller_prior=team.CLOSED_FORM_PRIOR.value, answer_delay=team.CLOSED_FORM_ANSWER_DELAY.value,
+            clearance=team.CLOSED_FORM_CLEARANCE.value, allow_cue=team.CLOSED_FORM_CUE.value,
+        )
         self._tf_buffer = tf2_ros.Buffer()
         self._tf_listener = ThreadedTransformListener(self._tf_buffer)
         self._latest_episode: EpisodeRecord | None = None
@@ -111,6 +135,8 @@ class TeamSearchNode(ArenaMixinNode):
         self.create_subscription(Bool, self._topic(STATE_RESETTING), self._reset, qos.latched())
         self.create_subscription(String, self._topic("team_search/action"), self._action, qos.reliable(100))
         self.create_subscription(String, self._topic("usar/audio/ack"), self._ack, qos.reliable(100))
+        if self._policy_name == POLICY:
+            self.create_subscription(String, self._topic("team_search/progress"), self._closed_form_progress, qos.latched())
         self.create_timer(1.0 / team.RATE_HZ.value, self._tick)
 
     def destroy_node(self) -> None:
@@ -126,6 +152,8 @@ class TeamSearchNode(ArenaMixinNode):
 
     def _fleet(self, msg: RobotFleet) -> None:
         bindings = {binding.name: binding for binding in robot_bindings(msg)}
+        if self._policy_name == POLICY:
+            self._worker_frames = {name: bindings[name].base_frame for name in self._executor.workers if name in bindings}
         for name, topics in self._topics.items():
             binding = bindings.get(name)
             if binding == topics.binding:
@@ -150,6 +178,9 @@ class TeamSearchNode(ArenaMixinNode):
                     *(self.create_subscription(Odometry, topic, functools.partial(self._odom, name), qos_profile_sensor_data) for topic in binding.odom_topics),
                 ]
 
+                if self._policy_name == POLICY:
+                    topics.subs.append(self.create_subscription(String, self._topic(call_coverage(name)), functools.partial(self._closed_form_audio, name), qos.reliable(10)))
+
     def _episode(self, msg: EpisodeRecord) -> None:
         current = self._latest_episode
         if current is not None and (msg.episode_id < current.episode_id or (msg.episode_id == current.episode_id and msg.outcome_state < current.outcome_state)):
@@ -173,9 +204,16 @@ class TeamSearchNode(ArenaMixinNode):
         if record.episode_id != self._executor.episode_id:
             self._clear_episode()
             self._executor.begin(record.episode_id, Time.from_msg(record.start_time).nanoseconds, self._now())
+            if self._policy_name == POLICY:
+                self._schedule = Schedule(record.episode_id, self._executor.start_ns, self._schedule_settings, self._policy_resolution, self._occupied)
 
     def _clear_episode(self) -> None:
-        self._executor.reset(self._now())
+        now = self._now()
+        if self._schedule is not None:
+            workers = self._schedule.budget(now)
+            self._publish_trace(dict(event="closed_form_budget", episode_id=self._schedule.episode, policy=POLICY, sim_ns=now, worker_seconds=workers, total_worker_seconds=sum(workers.values())))
+            self._schedule = None
+        self._executor.reset(now)
         self._worker_updates.clear()
         for topics in self._topics.values():
             self._clear_map(topics)
@@ -185,7 +223,8 @@ class TeamSearchNode(ArenaMixinNode):
         self._observations.publish(_json(dict(episode_id=None, sim_ns=self._now(), frame=self._frame, robots={}, workers={})))
 
     def _clear_map(self, topics: _RobotTopics) -> None:
-        topics.pending_map = None
+        topics.pending_map = topics.observed = None
+        topics.audio_ns = topics.still_from_ns = None
         if topics.map_stamp is not None:
             empty = OccupancyGrid()
             empty.header.frame_id = self._frame
@@ -197,6 +236,8 @@ class TeamSearchNode(ArenaMixinNode):
     def _action(self, msg: String) -> None:
         try:
             self._executor.now_ns = self._now()
+            if self._policy_name == POLICY:
+                raise ValueError("the closed_form policy owns the action ingress")
             self._executor.submit(Action.parse(_object(msg.data)))
         except (ValueError, OverflowError) as exc:
             self._publish_trace(dict(episode_id=self._executor.episode_id, sim_ns=self._now(), event="rejected", detail="invalid_action", error=str(exc)))
@@ -220,6 +261,12 @@ class TeamSearchNode(ArenaMixinNode):
         linear, angular = math.hypot(twist.linear.x, twist.linear.y), abs(twist.angular.z)
         robot = self._executor.robots[name]
         if self._executor.valid_stamp(stamp, self._now() + self._executor.fresh_ns) and math.isfinite(linear) and math.isfinite(angular) and (robot.velocity is None or stamp > robot.velocity[0]):
+            topics = self._topics[name]
+            previous = robot.velocity
+            if linear > self._executor.still_mps or angular > self._executor.still_radps:
+                topics.still_from_ns = None
+            elif topics.still_from_ns is None or previous is None or stamp-previous[0] > self._executor.fresh_ns:
+                topics.still_from_ns = stamp
             robot.velocity = (stamp, linear, angular)
 
     def _map(self, name: str, msg: OccupancyGrid) -> None:
@@ -269,6 +316,8 @@ class TeamSearchNode(ArenaMixinNode):
         origin.orientation.x = origin.orientation.y = 0.0
         origin.orientation.z, origin.orientation.w = math.sin(angle / 2), math.cos(angle / 2)
         topics.map_pub.publish(grid)
+        if self._policy_name == POLICY and grid.info.width and grid.info.height:
+            topics.observed = Grid(np.asarray(grid.data).reshape(grid.info.height, grid.info.width), (origin.position.x, origin.position.y), grid.info.resolution, angle)
         topics.map_stamp = stamp.nanoseconds
         topics.map_revision += 1
         topics.pending_map = None
@@ -294,7 +343,34 @@ class TeamSearchNode(ArenaMixinNode):
         topics.detections = {key: topics.detections[key] for key in keys}
         return [dict(topics.detections[key], age_ns=now - key[0]) for key in keys]
 
+    def _closed_form_audio(self, name: str, msg: String) -> None:
+        try:
+            span = json.loads(msg.data)
+        except ValueError:
+            return
+        topic = self._topics[name]
+        if span is None:
+            topic.audio_ns = None
+        elif isinstance(span, list) and len(span) == 2 and all(type(x) is int for x in span):
+            start, end = span
+            if 0 <= start < end and self._executor.valid_stamp(end, self._now()+self._executor.fresh_ns):
+                if topic.audio_ns is None or end > topic.audio_ns[1]:
+                    topic.audio_ns = (max(self._executor.start_ns, start), end)
+
+    def _closed_form_progress(self, msg: String) -> None:
+        try:
+            row = _object(msg.data)
+        except ValueError:
+            return
+        schedule = self._schedule
+        count, elapsed = row.get("found_count"), row.get("elapsed_s")
+        if schedule is not None and row.get("event") == "found" and type(count) is int and isinstance(elapsed, (int, float)):
+            if 0 <= elapsed <= (self._now()-schedule.start+self._executor.fresh_ns)/NS:
+                schedule.found = max(schedule.found, count)
+
     def _publish_trace(self, data: dict[str, object]) -> None:
+        if self._schedule is not None:
+            self._schedule.seen_event(data)
         actor = data.get("actor")
         topics = self._topics.get(actor) if isinstance(actor, str) else None
         self._trace.publish(_json(dict(data, map_revision=topics.map_revision if topics is not None else None)))
@@ -322,6 +398,9 @@ class TeamSearchNode(ArenaMixinNode):
         if self._executor.episode_id is None:
             return
         robots: dict[str, object] = {}
+        listeners: list[Listener] = []
+        bearings: list[Detection] = []
+        maps: dict[str, tuple[int, Grid]] = {}
         for name, topics in self._topics.items():
             robot = self._executor.robots[name]
             if topics.binding is None:
@@ -334,11 +413,42 @@ class TeamSearchNode(ArenaMixinNode):
             if vel is not None and (vel[0] > now or now - vel[0] > self._executor.fresh_ns):
                 vel = None
             heard = self._heard(topics, now)
+            if self._schedule is not None:
+                if topics.observed is not None:
+                    maps[name] = (topics.map_revision, topics.observed)
+                if pose is not None and vel is not None:
+                    span = topics.audio_ns
+                    audio = span is not None and now-self._executor.fresh_ns <= span[1] <= now+self._executor.fresh_ns
+                    still = vel[1] <= self._executor.still_mps and vel[2] <= self._executor.still_radps
+                    ready = robot.listen is None and topics.client.server_is_ready()
+                    silence_since = max(span[0], topics.still_from_ns)/NS if span is not None and topics.still_from_ns is not None else None
+                    listeners.append(Listener(name, (pose[0], pose[1]), still, audio, ready, robot.role, silence_since))
+                for row in heard:
+                    xy, bearing, stamp = row["xy"], row["bearing_rad"], row["stamp_ns"]
+                    if isinstance(xy, list) and isinstance(bearing, (float, int)) and type(stamp) is int and now-stamp <= NS:
+                        bearings.append(Detection(name, (float(xy[0]), float(xy[1])), bearing, stamp/NS, str(row["event_id"])))
             robots[name] = dict(
                 pose=pose, velocity=vel, nav=robot.navigation, role=robot.role, detections=heard, since_detection_ns=heard[-1]["age_ns"] if heard else None,
                 map=dict(topic=topics.map_pub.topic_name, stamp_ns=topics.map_stamp, revision=topics.map_revision) if topics.map_stamp is not None else None,
             )
-        self._observations.publish(_json(dict(episode_id=self._executor.episode_id, sim_ns=now, start_ns=self._executor.start_ns, remaining_ns=max(0, self._horizon - (now - self._executor.start_ns)), frame=self._frame, robots=robots, workers=self._executor.worker_state)))
+        remaining = max(0, self._horizon - (now - self._executor.start_ns))
+        observation: dict[str, object] = dict(episode_id=self._executor.episode_id, sim_ns=now, start_ns=self._executor.start_ns, remaining_ns=remaining, frame=self._frame, robots=robots, workers=self._executor.worker_state)
+        if self._schedule is not None:
+            workers = []
+            for name, frame in sorted(self._worker_frames.items()):
+                pose = self._transform(frame, Time())
+                if pose is not None and now-self._executor.fresh_ns <= pose[3] <= now:
+                    state = self._executor.worker_state.get(name, {}).get("working")
+                    workers.append(Worker(name, (pose[0], pose[1]), state if isinstance(state, bool) else None))
+            actions, decision = self._schedule.step(now, remaining, maps, tuple(listeners), tuple(workers), tuple(bearings))
+            if decision is not None:
+                self._publish_trace(decision)
+            for action in actions:
+                self._executor.submit(action)
+            if self._schedule.geometry is not None:
+                mass = self._schedule.belief.intensity(self._schedule.found)
+                observation["room_mass"] = self._schedule.geometry.graph.room_mass(np.log(np.maximum(mass, 1e-300)))
+        self._observations.publish(_json(observation))
 
     def _send(self, name: str, token: int, action: Action) -> bool:
         robot = self._topics[name]

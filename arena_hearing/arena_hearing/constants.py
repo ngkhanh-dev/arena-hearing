@@ -31,6 +31,10 @@ def detections(robot: str, frontend: str) -> str:
     return f"{robot}/hearing/{frontend}/detections"
 
 
+def call_coverage(robot: str) -> str:
+    return f"{robot}/hearing/call/coverage"
+
+
 def hearing_heartbeat(robot: str) -> str:
     return f"{robot}/lockstep/hearing"
 

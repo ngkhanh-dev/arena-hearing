@@ -92,15 +92,18 @@ def _openings_across(free: np.ndarray, occupied: np.ndarray, min_cells: int, max
     return narrow & before & after
 
 
-def find_openings(grid: MapGrid, min_width_m: float, max_width_m: float, depth_m: float) -> list[Opening]:
+def opening_regions(grid: MapGrid, min_width_m: float, max_width_m: float, depth_m: float) -> list[tuple[np.ndarray, np.ndarray]]:
     """Door-sized gaps between occupied cells, axis-aligned, with wider free space within ``depth_m`` on both sides."""
     cells = (int(round(min_width_m / grid.resolution)), int(round(max_width_m / grid.resolution)), max(int(round(depth_m / grid.resolution)), 1))
     free, occupied = grid.free, grid.occupied
     mask = _openings_across(free, occupied, *cells) | _openings_across(free.T, occupied.T, *cells).T
     labels, n = _label(mask, _SQUARE)
+    return [np.nonzero(labels == index) for index in range(1, n + 1)]
+
+
+def find_openings(grid: MapGrid, min_width_m: float, max_width_m: float, depth_m: float) -> list[Opening]:
     openings: list[Opening] = []
-    for label in range(1, n + 1):
-        rows, cols = np.nonzero(labels == label)
+    for rows, cols in opening_regions(grid, min_width_m, max_width_m, depth_m):
         x, y = grid.cells_to_world(rows, cols).mean(axis=0)
         openings.append(Opening(xy=(float(x), float(y))))
     return openings

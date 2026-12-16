@@ -6,7 +6,7 @@ import heapq
 import math
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
 
 import attrs
 import numpy as np
@@ -149,10 +149,26 @@ class DoorwayGraph:
     def __init__(self, snapshot: Snapshot) -> None:
         with np.load(snapshot.occupancy) as source:
             self.occupancy = source["occupancy"]
+        self._build(self.occupancy, snapshot.resolution_m, snapshot.origin_m, snapshot.rooms, snapshot.doors, snapshot.frontiers, snapshot.snapshot_id)
+
+    @classmethod
+    def from_observed(
+        cls, occupancy: np.ndarray, resolution_m: float, origin_m: XY,
+        rooms: tuple[Mapping[str, object], ...], doors: tuple[Mapping[str, object], ...], frontiers: tuple[Mapping[str, object], ...],
+    ) -> DoorwayGraph:
+        graph = cls.__new__(cls)
+        graph._build(occupancy, resolution_m, origin_m, rooms, doors, frontiers, "online SLAM")
+        return graph
+
+    def _build(
+        self, occupancy: np.ndarray, resolution_m: float, origin_m: tuple[float, ...],
+        rooms: tuple[Mapping[str, object], ...], doors: tuple[Mapping[str, object], ...], frontiers: tuple[Mapping[str, object], ...], label: str,
+    ) -> None:
+        self.occupancy = occupancy
         if self.occupancy.ndim != 2 or not np.isin(self.occupancy, [-1, 0, 100]).all():
-            raise ValueError(f"{snapshot.snapshot_id}: expected a 2D occupancy array with values -1, 0 and 100")
-        self.resolution_m = snapshot.resolution_m
-        self.origin_m = np.asarray(snapshot.origin_m, dtype=float)
+            raise ValueError(f"{label}: expected a 2D occupancy array with values -1, 0 and 100")
+        self.resolution_m = resolution_m
+        self.origin_m = np.asarray(origin_m, dtype=float)
         self.cells = np.argwhere(self.occupancy == 0)
         self.positions = self._xy(self.cells)
         self._cell_index = np.full(self.occupancy.shape, -1, dtype=np.int32)
@@ -160,27 +176,28 @@ class DoorwayGraph:
         self.rooms: dict[str, _RoomGrid] = {}
         self._room_members: dict[str, np.ndarray] = {}
         self.room_names = np.full(len(self.cells) + 1, UNKNOWN, dtype=object)
-        for row in snapshot.rooms:
+        for row in rooms:
             name = str(row["room_id"])
             cells = self._observed_cells(row["cells_rc"])
             if not len(cells):
                 continue
             indices = self._cell_index[tuple(cells.T)]
             if name == UNKNOWN or name in self.rooms or np.any(self.room_names[indices] != UNKNOWN):
-                raise ValueError(f"{snapshot.snapshot_id}: duplicate, overlapping or reserved room ID {name!r}")
+                raise ValueError(f"{label}: duplicate, overlapping or reserved room ID {name!r}")
             self.room_names[indices] = name
             self._room_members[name] = indices
             self.rooms[name] = _RoomGrid.build(cells, self.occupancy.shape, self._xy(cells), self.resolution_m)
 
         openings = []
-        for door in snapshot.doors:
-            xy = tuple(float(value) for value in door["center_xy_m"])
+        for door in doors:
+            x, y = cast(Iterable[float], door["center_xy_m"])
+            xy = (float(x), float(y))
             cell = self._cell_at(xy)
             # Door labels by themselves do not establish that their aperture was observed.
             if cell is None or self.occupancy[cell] != 0:
                 continue
             sides = []
-            for room in dict.fromkeys(door["observed_room_ids"]):
+            for room in dict.fromkeys(cast(Iterable[str], door["observed_room_ids"])):
                 if room not in self.rooms:
                     continue
                 grid = self.rooms[room]
@@ -192,8 +209,8 @@ class DoorwayGraph:
                 openings.extend([attrs.evolve(a, partner=len(openings) + 1), attrs.evolve(b, partner=len(openings))])
             elif len(sides) == 1:
                 openings.append(attrs.evolve(sides[0], frontier=True))
-        for frontier in snapshot.frontiers:
-            room = frontier["room_id"]
+        for frontier in frontiers:
+            room = str(frontier["room_id"])
             if room not in self.rooms:
                 continue
             cells = self._observed_cells(frontier["cells_rc"])
@@ -260,7 +277,7 @@ class DoorwayGraph:
         cell = self._cell_at(xy)
         if cell is None or self.occupancy[cell] != 0:
             return
-        room = self.room_names[self._cell_index[cell]]
+        room = str(self.room_names[self._cell_index[cell]])
         if room not in self.rooms:
             return
         grid = self.rooms[room]
@@ -329,7 +346,7 @@ class DoorwayGraph:
                 if np.allclose(position, previous.positions[source], rtol=0, atol=1e-8):
                     migrated[index] = log_belief[source] - prior
         migrated[-1] = log_belief[-1] - prior
-        return migrated - logsumexp(migrated)
+        return migrated - cast(float, logsumexp(migrated))
 
     def room_mass(self, log_belief: np.ndarray) -> dict[str, float]:
         probability = np.exp(log_belief)
