@@ -142,3 +142,20 @@ def test_silence_uses_only_the_valid_stationary_subinterval() -> None:
     b.update(11.0, (Listener("a", listener.xy, True, False),), (), ())
     nearby = geo.index(listener.xy)
     assert a.log_mass[nearby] < b.log_mass[nearby]
+
+
+def test_policy_issues_cue_and_worker_pause_after_the_executor_confirms_stationarity() -> None:
+    policy = Schedule(1, 0, Settings(), 0.25, 50)
+    duration = 4_000_000_000
+    policy.pending = {"jackal": None}
+    policy.dwell_targets = {"jackal": duration}
+    policy.cues = ("jackal",)
+    policy.pauses = (("worker", 4.0),)
+    robot = Listener("jackal", (1.0, 1.0), True, True)
+    worker = Worker("worker", (2.0, 1.0), True)
+    assert policy.step(100_000_000, 10_000_000_000, {}, (robot,), (worker,), ())[0] == []
+    policy.seen_event(dict(episode_id=1, sim_ns=200_000_000, actor="jackal", policy="closed_form", kind="listen", event="applied", detail="stationary"))
+    actions, _ = policy.step(300_000_000, 10_000_000_000, {}, (robot,), (worker,), ())
+    assert [(a.actor, a.kind) for a in actions] == [("jackal", "call_out"), ("worker", "pause")]
+    assert actions[1].duration_ns == 3_900_000_000
+    assert policy.step(400_000_000, 10_000_000_000, {}, (robot,), (worker,), ())[0] == []
