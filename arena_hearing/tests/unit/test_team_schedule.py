@@ -150,3 +150,53 @@ def test_late_ack_at_expiry_has_no_effect_and_roles_require_judge_ack() -> None:
 def test_invalid_wire_action_fails_closed(fields: dict[str, object]) -> None:
     with pytest.raises(ValueError):
         Harness().action("goal", 1, **dict({"target": [1, 2, 0]}, **fields))
+
+
+@pytest.mark.parametrize("ack", ["missing", "rejected", "late", "accepted_no_transition"])
+def test_natural_worker_recovery_does_not_apply_a_resume_request(ack: str) -> None:
+    h = Harness()
+    e = h.engine
+    resume = h.action("resume", 2, "worker", at_ns=150, pause_id="original-pause")
+    e.audio_ack(dict(event="worker_applied", episode_id=7, worker="worker", applied_ns=120, working=False, pause_ids=[resume.pause_id]), 120)
+    e.submit(resume)
+    e.tick(150)
+    reply = dict(event="command_ack", episode_id=7, request_id=resume.request_id, accepted=ack != "rejected", scheduled_ns=150, reason="test rejection")
+    if ack in ("rejected", "accepted_no_transition"):
+        e.audio_ack(reply, 155)
+    e.audio_ack(dict(event="worker_applied", episode_id=7, worker="worker", applied_ns=200, working=True, pause_ids=[], resume_request_ids=[]), 200)
+    e.tick(500)
+    if ack == "late":
+        e.audio_ack(reply, 510)
+    assert e.worker_state["worker"]["working"] is True
+    assert h.events("applied") == []
+    expected = {
+        "missing": ["audio_ack_timeout"],
+        "rejected": ["audio_command_ack"],
+        "late": ["audio_ack_timeout"],
+        "accepted_no_transition": [],
+    }
+    assert [row["detail"] for row in h.events("rejected")] == expected[ack]
+
+
+@pytest.mark.parametrize("source_first", [False, True])
+def test_resume_trace_requires_both_matching_acks_in_either_order(source_first: bool) -> None:
+    h = Harness()
+    e = h.engine
+    resume = h.action("resume", 2, "worker", at_ns=150, pause_id="original-pause")
+    unrelated = h.action("resume", 3, "worker", at_ns=150, pause_id=resume.pause_id)
+    e.audio_ack(dict(event="worker_applied", episode_id=7, worker="worker", applied_ns=120, working=False, pause_ids=[resume.pause_id]), 120)
+    e.submit(resume)
+    e.submit(unrelated)
+    e.tick(150)
+    command = dict(event="command_ack", episode_id=7, request_id=resume.request_id, accepted=True, scheduled_ns=150)
+    source = dict(event="worker_applied", episode_id=7, worker="worker", applied_ns=170, working=True, pause_ids=[], resume_request_ids=[resume.request_id])
+    e.audio_ack(dict(command, request_id=unrelated.request_id), 151)
+    first, second = (source, command) if source_first else (command, source)
+    e.audio_ack(first, 170)
+    assert h.events("applied") == []
+    e.audio_ack(second, 175)
+    e.audio_ack(command, 176)
+    e.audio_ack(source, 177)
+    e.tick(500)
+    assert [(row["action_id"], row["applied_ns"]) for row in h.events("applied")] == [(resume.action_id, 170)]
+    assert h.events("rejected") == []

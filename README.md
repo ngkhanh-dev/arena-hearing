@@ -530,8 +530,10 @@ observation frame. Choose targets from observed space. A `role` takes
 `role: "listener"` or `"searcher"` and updates the episode judge. `pause` takes
 a worker and `duration_ns`. Its trace gives the request ID to use as `pause_id`
 for an early `resume`. A `call_out` takes a robot. `noop` takes a robot and
-only records the decision. The Auditory command ACK confirms acceptance;
-the worker source ACK reports when propagation changed its working state.
+only records the decision. Hearing records a worker action as applied after
+Auditory accepts it and the propagated worker transition identifies that
+request. For an early resume, the transition carries `resume_request_ids`.
+A worker whose pause expires naturally still reports its working state.
 
 Pose entries are `[x_m, y_m, yaw_rad, stamp_ns]`. Velocity entries are
 `[stamp_ns, linear_mps, angular_radps]`. Missing or stale pose and velocity samples are null. Detection IDs are scoped

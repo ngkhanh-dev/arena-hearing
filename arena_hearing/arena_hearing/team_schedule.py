@@ -96,7 +96,9 @@ class AudioRequest:
     action: Action
     wire: dict[str, object]
     next_ns: int
-    acknowledged: bool = False
+    accepted: bool | None = None
+    scheduled_ns: int | None = None
+    applied_ns: int | None = None
 
 
 @dataclass
@@ -189,10 +191,10 @@ class Executor:
         self._roles()
         for ident, request in tuple(self._audio.items()):
             if now_ns >= request.action.expires_ns:
-                if not request.acknowledged:
+                if request.accepted is None:
                     self._event(request.action, "rejected", "audio_ack_timeout")
                 del self._audio[ident]
-            elif not request.acknowledged and now_ns >= request.next_ns:
+            elif request.accepted is None and now_ns >= request.next_ns:
                 request.next_ns = now_ns + self.retry_ns
                 self.audio(request.wire)
 
@@ -369,11 +371,16 @@ class Executor:
             return
         if data.get("event") == "command_ack":
             ident = data.get("request_id")
+            accepted = data.get("accepted")
             request = self._audio.get(ident) if isinstance(ident, str) else None
-            if request is None or request.acknowledged or now_ns >= request.action.expires_ns or type(data.get("accepted")) is not bool:
+            if request is None or request.accepted is not None or now_ns >= request.action.expires_ns or type(accepted) is not bool:
                 return
-            request.acknowledged = True
-            self._event(request.action, "acknowledged" if data["accepted"] else "rejected", "audio_command_ack", request_id=ident, scheduled_ns=data.get("scheduled_ns") if type(data.get("scheduled_ns")) is int else None, error=data.get("error") if isinstance(data.get("error"), str) else None)
+            request.accepted = accepted
+            scheduled = data.get("scheduled_ns")
+            request.scheduled_ns = scheduled if type(scheduled) is int else None
+            error = data.get("reason", data.get("error"))
+            self._event(request.action, "acknowledged" if request.accepted else "rejected", "audio_command_ack", request_id=ident, scheduled_ns=request.scheduled_ns, error=error if isinstance(error, str) else None)
+            self._confirm_audio_application(request)
         elif data.get("event") == "worker_applied":
             stamp, worker = data.get("applied_ns"), data.get("worker")
             pauses = data.get("pause_ids")
@@ -383,12 +390,26 @@ class Executor:
             if previous is not None and stamp <= cast(int, previous["applied_ns"]):
                 return
             self.worker_state[worker] = dict(working=data["working"], applied_ns=stamp, pause_ids=pauses)
-            self.trace(dict(episode_id=self.episode_id, actor=worker, sim_ns=stamp, event="worker_applied", working=data["working"], pause_ids=pauses))
-            for ident, request in self._audio.items():
-                action = request.action
-                if action.actor != worker:
-                    continue
-                pause_applied = action.kind == "pause" and ident in pauses and (previous is None or ident not in cast(list[str], previous["pause_ids"]))
-                resumed = action.kind == "resume" and data["working"] and previous is not None and action.pause_id in cast(list[str], previous["pause_ids"]) and stamp >= action.at_ns
-                if pause_applied or resumed:
-                    self._event(action, "applied", "worker_source_ack", applied_ns=stamp, request_id=ident)
+            resume_ids = data.get("resume_request_ids", [])
+            resumes = resume_ids if data["working"] and isinstance(resume_ids, list) and all(isinstance(ident, str) for ident in resume_ids) else []
+            self.trace(dict(episode_id=self.episode_id, actor=worker, sim_ns=stamp, event="worker_applied", working=data["working"], pause_ids=pauses, resume_request_ids=resumes))
+            previous_pauses = set(cast(list[str], previous["pause_ids"])) if previous is not None else set()
+            newly_paused = set(cast(list[str], pauses)) - previous_pauses if not data["working"] else set()
+            for kind, ids in (("pause", newly_paused), ("resume", set(resumes))):
+                for ident in sorted(ids):
+                    request = self._audio.get(ident)
+                    if request is None or request.accepted is False or request.applied_ns is not None:
+                        continue
+                    action = request.action
+                    if action.actor != worker or action.kind != kind or not action.at_ns <= stamp <= now_ns < action.expires_ns:
+                        continue
+                    request.applied_ns = stamp
+                    self._confirm_audio_application(request)
+
+    def _confirm_audio_application(self, request: AudioRequest) -> None:
+        # Either ACK can arrive first. Only explicit evidence for this request
+        # can turn accepted scheduling into an applied source transition.
+        if request.accepted and request.applied_ns is not None:
+            earliest = request.scheduled_ns if request.scheduled_ns is not None else request.action.at_ns
+            if request.applied_ns >= earliest:
+                self._event(request.action, "applied", "worker_source_ack", applied_ns=request.applied_ns, request_id=request.action.request_id)
