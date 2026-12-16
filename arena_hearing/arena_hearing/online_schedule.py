@@ -7,7 +7,7 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
-from arena_hearing.closed_form import Decision, Detection, Listener, Pause, Settings, TeamBelief, Worker, decide
+from arena_hearing.closed_form import Decision, Detection, Listener, Pause, Room, Settings, TeamBelief, Worker, decide
 from arena_hearing.doorway_belief import XY
 from arena_hearing.observed_rooms import Grid, ObservedRooms, fuse
 from arena_hearing.team_schedule import NS, Action, ListeningWindow
@@ -32,6 +32,7 @@ class Schedule:
     occupied: int
     belief: TeamBelief = field(init=False)
     geometry: ObservedRooms | None = None
+    local_geometry: dict[str, tuple[int, ObservedRooms]] = field(default_factory=dict, init=False)
     found: int = 0
     sequence: int = 0
     last: int = -1
@@ -171,13 +172,19 @@ class Schedule:
             rooms=[dict(room=row.name, mass=row.mass, distance_m=row.distance, savings_s=row.savings) for row in decision.rooms],
             candidates=decision.scores,
             audio_dropout=missing,
+            observed_doors=len(geometry.door_approaches),
+            listener_eligibility=decision.listener_eligibility,
             map_revisions=dict(revisions),
         )
         if self.pending:
             diagnostics["reason"] = "listen_in_progress"
             return actions, diagnostics
         assigned = {stop.robot for stop in decision.stops}
-        staging = sorted((min((nav[robot.name][idx] for xy in geometry.doors.values() if (idx := geometry.index(xy)) >= 0), default=np.inf), robot.role != "listener", robot.name) for robot in listeners if robot.name not in assigned)
+        safe_approaches = geometry.approach_cells & (geometry.clearance >= self.conf.clearance)
+        staging = sorted(
+            (float(np.min(nav[robot.name][safe_approaches], initial=np.inf)), robot.role != "listener", robot.name)
+            for robot in listeners if robot.name not in assigned
+        )
         assigned.update(name for _, _, name in staging[: max(0, len(listeners) - 1 - len(assigned))])
         roles = {robot.name: "listener" if robot.name in assigned else "searcher" for robot in listeners}
         diagnostics["roles"] = roles
@@ -204,7 +211,11 @@ class Schedule:
         for robot in listeners:
             if not robot.ready or robot.name in self.goals:
                 continue
-            target = self._target(geometry, nav[robot.name], robot, claims, decision, stage=roles[robot.name] == "listener")
+            target = self._target(geometry, nav[robot.name], robot.name, claims, decision.rooms, stage=roles[robot.name] == "listener")
+            if target is None and robot.name in maps and not np.any(np.isfinite(nav[robot.name])):
+                local = self._local_map(robot.name, *maps[robot.name])
+                if local is not None:
+                    target = self._target(local, local.distances(robot.xy), robot.name, claims, (), stage=False)
             if target is None:
                 continue
             self.goals[robot.name] = target
@@ -214,21 +225,34 @@ class Schedule:
             actions.append(self.action(robot.name, "goal", now, min(deadline, now + 3 * NS), "observed frontier or ranked room", target=[*target, yaw]))
         return actions, diagnostics
 
-    def _target(self, geometry: ObservedRooms, lengths: np.ndarray, robot: Listener, claims: list[XY], decision: Decision, *, stage: bool) -> XY | None:
+    def _local_map(self, name: str, revision: int, grid: Grid) -> ObservedRooms | None:
+        cached = self.local_geometry.get(name)
+        if cached is not None and cached[0] == revision:
+            return cached[1]
+        joined = fuse((grid,), self.resolution, self.occupied)
+        if joined is None:
+            return None
+        previous = cached[1] if cached is not None else None
+        if previous is None or previous.grid.origin != joined.origin or not np.array_equal(previous.grid.data, joined.data):
+            previous = ObservedRooms(joined, previous)
+        self.local_geometry[name] = revision, previous
+        return previous
+
+    def _target(self, geometry: ObservedRooms, lengths: np.ndarray, name: str, claims: list[XY], rooms: tuple[Room, ...], *, stage: bool) -> XY | None:
         points = geometry.graph.positions
         valid = np.isfinite(lengths) & (lengths >= 0.55) & (geometry.clearance >= self.conf.clearance)
-        for point in (*claims, *self.recent.get(robot.name, [])[-12:]):
+        for point in (*claims, *self.recent.get(name, [])[-12:]):
             valid &= np.linalg.norm(points - point, axis=1) >= 0.55
-        # A known doorway can be a staging goal, then the next decision scores a stop at arrival.
         if stage:
-            for xy in sorted(geometry.doors.values(), key=lambda dst: (math.dist(dst, robot.xy), dst)):
-                index = geometry.index(xy)
-                if index >= 0 and valid[index]:
-                    return xy
+            # Prefer a goal inside the listen radius to allow for Nav2's goal tolerance.
+            for approaches in (geometry.inner_approach_cells, geometry.approach_cells):
+                if np.any(valid & approaches):
+                    index = int(np.argmin(np.where(valid & approaches, lengths, np.inf)))
+                    return float(points[index, 0]), float(points[index, 1])
         if np.any(valid & geometry.frontier):
             index = int(np.argmin(np.where(valid & geometry.frontier, lengths, np.inf)))
             return float(points[index, 0]), float(points[index, 1])
-        for room in decision.rooms:
+        for room in rooms:
             candidates = valid & (geometry.graph.room_names[:-1] == room.name)
             if np.any(candidates):
                 index = int(np.argmax(np.where(candidates, self.belief.log_mass[:-1], -np.inf)))

@@ -49,6 +49,8 @@ def fuse(grids: tuple[Grid, ...], resolution: float, occupied: int) -> MapGrid |
 
 
 class ObservedRooms:
+    listen_radius = 0.75
+
     def __init__(self, grid: MapGrid, previous: ObservedRooms | None = None) -> None:
         self.grid = grid
         free = grid.free
@@ -101,6 +103,19 @@ class ObservedRooms:
             targets.extend(neighbors[valid])
             weights.extend(np.full(np.count_nonzero(valid), grid.resolution * math.hypot(dr, dc)))
         self.navigation = coo_matrix((weights, (sources, targets)), shape=(len(row), len(row))).tocsr()
+        # Keep a reachable approach on either side of each observed doorway.
+        self.door_approaches: dict[str, np.ndarray] = {}
+        self.approach_cells = np.zeros(len(row), dtype=bool)
+        self.inner_approach_cells = np.zeros(len(row), dtype=bool)
+        for door, xy in sorted(self.doors.items()):
+            index = self.index(xy)
+            if index >= 0:
+                # The actual robot pose can lie up to half a cell diagonal from its center.
+                limit = self.listen_radius + grid.resolution / math.sqrt(2)
+                near = dijkstra(self.navigation, indices=index, limit=limit)
+                self.door_approaches[door] = np.flatnonzero(np.isfinite(near))
+                self.approach_cells |= near <= self.listen_radius
+                self.inner_approach_cells |= near <= self.listen_radius - 0.25
 
     @staticmethod
     def _room_ids(grid: MapGrid, regions: dict[int, np.ndarray], previous: ObservedRooms | None) -> dict[int, str]:

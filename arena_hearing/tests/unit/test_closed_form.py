@@ -122,6 +122,51 @@ def test_greedy_selects_a_positive_stop_then_a_positive_worker_pause() -> None:
     assert all(float(row["gain_s"]) > 0.0 for row in selected)
 
 
+def test_listener_stages_and_scores_at_a_safe_approach_to_a_narrow_door() -> None:
+    geometry = room_map()
+    conf = Settings(clearance=0.6)
+    schedule = Schedule(1, 0, conf, 0.25, 50)
+    schedule.belief.set_graph(geometry.graph)
+    ((door, center),) = geometry.doors.items()
+    assert geometry.clearance[geometry.index(center)] < conf.clearance
+
+    start = (1.125, 1.625)
+    target = schedule._target(geometry, geometry.distances(start), "a", [], (), stage=True)
+    assert target is not None
+    index = geometry.index(target)
+    assert index in geometry.door_approaches[door]
+    assert geometry.clearance[index] >= conf.clearance
+
+    for pose, eligibility in ((target, "scored"), (center, "unsafe_pose"), (start, "no_nearby_observed_door")):
+        listener = Listener("a", pose, True, True)
+        decision = decide(geometry, schedule.belief, 0, 0.0, 30.0, (listener,), (), {"a": geometry.distances(pose)})
+        assert decision.listener_eligibility == {"a": eligibility}
+        assert bool(decision.scores) == (eligibility == "scored")
+
+
+def test_map_disagreement_does_not_block_all_scoring_or_exploration() -> None:
+    room = room_map()
+    grid = room.grid
+    own = Grid(grid.data, grid.origin, grid.resolution)
+    searcher = Listener("searcher", (1.125, 1.625), True, True)
+    listener = Listener("listener", (2.625, 1.625), True, True, role="listener")
+    conflicting = grid.data.copy()
+    col, row = np.floor((np.asarray(searcher.xy) - grid.origin) / grid.resolution).astype(int)
+    conflicting[row, col] = 100
+    other = Grid(conflicting, grid.origin, grid.resolution)
+    schedule = Schedule(1, 0, Settings(braking=0.1), grid.resolution, 50)
+
+    actions, diagnostic = schedule.step(
+        NS, 30 * NS, {"searcher": (1, own), "listener": (1, other)}, (searcher, listener), (), (),
+    )
+    assert diagnostic is not None
+    assert diagnostic["listener_eligibility"] == {"searcher": "unsafe_pose", "listener": "scored"}
+    assert schedule.geometry is not None
+    assert schedule.geometry.index(searcher.xy) == -1
+    assert schedule.local_geometry["searcher"][1].index(searcher.xy) >= 0
+    assert any(action.kind == "goal" and action.actor == "searcher" for action in actions)
+
+
 def test_room_ids_follow_shared_cells_when_the_map_grows() -> None:
     first = room_map()
     changed = first.grid.data.copy()

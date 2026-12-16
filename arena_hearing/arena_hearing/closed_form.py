@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import cast
 
 import numpy as np
@@ -193,6 +193,7 @@ class Decision:
     pauses: tuple[Pause, ...]
     scores: tuple[dict[str, object], ...]
     rooms: tuple[Room, ...]
+    listener_eligibility: dict[str, str] = field(default_factory=dict)
 
 
 def decide(
@@ -207,7 +208,7 @@ def decide(
 ) -> Decision:
     conf, graph = belief.conf, geometry.graph
     mass = belief.intensity(found)
-    ranked_from = [nav[r.name] for r in listeners if r.role == "searcher"]
+    ranked_from = [nav[r.name] for r in listeners if r.role == "searcher" and np.any(np.isfinite(nav[r.name]))]
     if not ranked_from:
         ranked_from = list(nav.values())
     if not ranked_from:
@@ -255,19 +256,31 @@ def decide(
 
     natural = max(0.0, period - (now - belief.last_call)) if belief.last_call is not None else period
     candidates = []
+    eligibility: dict[str, str] = {}
     for r in sorted(listeners, key=lambda item: (item.role, item.name)):
-        if not r.ready or not r.audio:
+        index = geometry.index(r.xy)
+        if not r.ready:
+            eligibility[r.name] = "unavailable"
             continue
-        for door, xy in sorted(geometry.doors.items()):
-            index = geometry.index(xy)
-            if index < 0 or nav[r.name][index] > 0.75 or geometry.clearance[index] < conf.clearance:
+        if not r.audio:
+            eligibility[r.name] = "audio_stale"
+            continue
+        if index < 0 or geometry.clearance[index] < conf.clearance:
+            eligibility[r.name] = "unsafe_pose"
+            continue
+        eligibility[r.name] = "no_nearby_observed_door"
+        for door, approach in geometry.door_approaches.items():
+            if index not in approach or math.dist(r.xy, geometry.doors[door]) > geometry.listen_radius:
                 continue
+            if eligibility[r.name] != "scored":
+                eligibility[r.name] = "no_listening_window"
             for dwell in (2.0, 4.0, 6.0):
                 if dwell + conf.speed / conf.braking > remaining:
                     continue
                 for due, cue in ((natural, False), (conf.answer_delay, True)):
                     if due < dwell and (conf.allow_cue or not cue):
                         candidates.append(Stop(r.name, door, dwell, due, cue))
+                        eligibility[r.name] = "scored"
 
     chosen: tuple[Stop, ...] = ()
     pauses: tuple[Pause, ...] = ()
@@ -307,4 +320,4 @@ def decide(
         pauses = (*pauses, best_pause)
         base += gain
         workers_left.remove(best_pause.worker)
-    return Decision(chosen, pauses, tuple(scores), rooms)
+    return Decision(chosen, pauses, tuple(scores), rooms, eligibility)
