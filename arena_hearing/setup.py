@@ -40,6 +40,7 @@ setup(
             'hearing_call_frontend = arena_hearing.call_frontend_node:main',
             'hearing_setup = arena_hearing.weights:main',
             'hearing_audio_replay = arena_hearing.audio_replay:main',
+            'hearing_team_search = arena_hearing.team_search_node:main',
             'hearing_search_driver = arena_hearing.search_driver_node:main',
         ],
         'arena_mcp.domains': [

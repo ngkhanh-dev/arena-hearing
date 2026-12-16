@@ -8,7 +8,7 @@ from arena_simulation_setup.tree.assets.sound_catalog import SoundLibrary
 from launch_ros.actions import Node
 
 from arena_hearing.belief_grid import NOMINAL_EVENT_RATE_HZ
-from arena_hearing.params import BeliefGroup, DriverGroup, Frontend, HearingGroup, PolicyGroup, all_params
+from arena_hearing.params import BeliefGroup, DriverGroup, Frontend, HearingGroup, PolicyGroup, TeamGroup, all_params
 
 _PREFIX = "robot.hearing."
 _POLICY_KEY = f"{_PREFIX}policy"
@@ -53,7 +53,13 @@ def _hearing(context: launch.LaunchContext) -> list[launch.LaunchDescriptionEnti
     actions: list[launch.LaunchDescriptionEntity] = [node("hearing_belief", "hearing_belief_node"), node("hearing_policy", "hearing_policy")]
     if frontend in _FRONTEND_NODES:
         actions.append(node(*_FRONTEND_NODES[frontend]))
-    if forwarded.get(DriverGroup.ENABLED.name):
+    driver_enabled = forwarded.get(DriverGroup.ENABLED.name)
+    team_enabled = forwarded.get(TeamGroup.ENABLED.name)
+    if driver_enabled and team_enabled:
+        raise ValueError("hearing driver.enabled and team.enabled both claim NavigateToPose")
+    if team_enabled:
+        actions.append(node("hearing_team_search", "hearing_team_search"))
+    elif driver_enabled:
         actions.append(node("hearing_search_driver", "hearing_search_driver"))
     return actions
 

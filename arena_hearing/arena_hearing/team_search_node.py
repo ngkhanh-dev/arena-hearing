@@ -1,0 +1,417 @@
+"""ROS adapter for the compared-schedule executor and its public observations."""
+
+from __future__ import annotations
+
+import copy
+import functools
+import json
+import math
+from dataclasses import dataclass, field
+
+import tf2_ros
+from action_msgs.msg import GoalStatus
+from arena_rclpy_mixins import ArenaMixinNode, qos
+from arena_rclpy_mixins.transforms import ThreadedTransformListener
+from arena_robots.fleet import RobotBinding, robot_bindings
+from arena_robots_msgs.msg import SoundDetection
+from arena_runtime_msgs.msg import EpisodeRecord, RobotFleet
+from geometry_msgs.msg import Quaternion
+from nav2_msgs.action import NavigateToPose
+from nav_msgs.msg import OccupancyGrid, Odometry
+from rcl_interfaces.srv import SetParameters
+from rclpy.action import ActionClient
+from rclpy.action.client import ClientGoalHandle
+from rclpy.parameter import Parameter
+from rclpy.publisher import Publisher
+from rclpy.qos import qos_profile_sensor_data
+from rclpy.subscription import Subscription
+from rclpy.task import Future
+from rclpy.time import Time
+from std_msgs.msg import Bool, String
+
+from arena_hearing.constants import MAP, NAVIGATE_TO_POSE, STATE_RESETTING, STATE_ROBOTS, TEAM_OBSERVATION, TEAM_TRACE, detections
+from arena_hearing.params import Configuration
+from arena_hearing.team_schedule import NS, Action, Executor, Robot
+
+
+def _json(data: dict[str, object]) -> String:
+    return String(data=json.dumps(data, allow_nan=False))
+
+
+def _object(data: str) -> dict[str, object]:
+    decoded = json.loads(data)
+    if not isinstance(decoded, dict):
+        raise ValueError("expected a JSON object")
+    return decoded
+
+
+def _yaw(q: Quaternion) -> float:
+    return math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+
+
+@dataclass
+class _RobotTopics:
+    client: ActionClient
+    map_pub: Publisher
+    binding: RobotBinding | None = None
+    subs: list[Subscription] = field(default_factory=list)
+    pending_map: OccupancyGrid | None = None
+    map_stamp: int | None = None
+    map_revision: int = 0
+    detections: dict[tuple[int, str], dict[str, object]] = field(default_factory=dict)
+    pending_detections: dict[tuple[int, str], SoundDetection] = field(default_factory=dict)
+
+
+class TeamSearchNode(ArenaMixinNode):
+    def __init__(self) -> None:
+        super().__init__("hearing_team_search")
+        config = Configuration(self)
+        team = config.Team
+        self._tg = config.Hearing.TG_NODE.value
+        self._frontend = config.Hearing.FRONTEND.value
+        self._frame = config.Map.FRAME.value
+        self._horizon = int(team.HORIZON_S.value * NS)
+        self._tf_buffer = tf2_ros.Buffer()
+        self._tf_listener = ThreadedTransformListener(self._tf_buffer)
+        self._latest_episode: EpisodeRecord | None = None
+        self._resetting = False
+        self._reset_floor: int | None = None
+        self._last_tick: tuple[int, int | None] | None = None
+        self._worker_updates: list[dict[str, object]] = []
+        self._topics: dict[str, _RobotTopics] = {}
+        self._handles: dict[int, ClientGoalHandle] = {}
+        self._trace = self.create_publisher(String, self._topic(TEAM_TRACE), qos.reliable(100))
+        self._observations = self.create_publisher(String, self._topic(TEAM_OBSERVATION), qos.latched())
+        self._audio = self.create_publisher(String, self._topic("usar/audio/command"), qos.reliable(100))
+        self._judge = self.create_client(SetParameters, self._topic("set_parameters"))
+        names = sorted(set(team.ROBOTS.value.replace(",", " ").split()))
+        workers = frozenset(team.WORKERS.value.replace(",", " ").split())
+        if not names or workers.intersection(names):
+            raise ValueError("team.robots must name search robots and be disjoint from team.workers")
+        self._executor = Executor(
+            {name: Robot(available=False) for name in names},
+            workers,
+            self._publish_trace,
+            self._send,
+            self._cancel,
+            lambda data: self._audio.publish(_json(data)),
+            self._set_roles,
+            int(team.FRESH_S.value * NS),
+            team.STILL_MPS.value,
+            team.STILL_RADPS.value,
+        )
+        for name in names:
+            self._topics[name] = _RobotTopics(
+                ActionClient(self, NavigateToPose, self._topic(f"{name}/{NAVIGATE_TO_POSE}")),
+                self.create_publisher(OccupancyGrid, self._topic(f"team_search/map/{name}"), qos.latched()),
+            )
+        self.create_subscription(RobotFleet, self._topic(STATE_ROBOTS), self._fleet, qos.latched())
+        self.create_subscription(EpisodeRecord, self._topic("state/episode"), self._episode, qos.latched())
+        self.create_subscription(Bool, self._topic(STATE_RESETTING), self._reset, qos.latched())
+        self.create_subscription(String, self._topic("team_search/action"), self._action, qos.reliable(100))
+        self.create_subscription(String, self._topic("usar/audio/ack"), self._ack, qos.reliable(100))
+        self.create_timer(1.0 / team.RATE_HZ.value, self._tick)
+
+    def destroy_node(self) -> None:
+        self._executor.reset(self._now())
+        self._tf_listener.close()
+        super().destroy_node()
+
+    def _topic(self, suffix: str) -> str:
+        return self.resolve_topic_name(f"{self._tg}/{suffix}")
+
+    def _now(self) -> int:
+        return self.get_clock().now().nanoseconds
+
+    def _fleet(self, msg: RobotFleet) -> None:
+        bindings = {binding.name: binding for binding in robot_bindings(msg)}
+        for name, topics in self._topics.items():
+            binding = bindings.get(name)
+            if binding == topics.binding:
+                continue
+            for sub in topics.subs:
+                self.destroy_subscription(sub)
+            topics.subs.clear()
+            topics.binding = binding
+            self._clear_map(topics)
+            topics.detections.clear()
+            topics.pending_detections.clear()
+            robot = self._executor.robots[name]
+            self._executor.now_ns = self._now()
+            self._executor.stop_robot(name)
+            robot.available = binding is not None
+            if binding is not None:
+                scope = f"{name}/{MAP}"
+                topics.subs = [
+                    self.create_subscription(OccupancyGrid, self._topic(scope), functools.partial(self._map, name), qos.latched()),
+                    self.create_subscription(SoundDetection, self._topic(detections(name, self._frontend)), functools.partial(self._detection, name), qos.reliable(50)),
+                    *(self.create_subscription(Odometry, topic, functools.partial(self._odom, name), qos_profile_sensor_data) for topic in binding.odom_topics),
+                ]
+
+    def _episode(self, msg: EpisodeRecord) -> None:
+        current = self._latest_episode
+        if current is not None and (msg.episode_id < current.episode_id or (msg.episode_id == current.episode_id and msg.outcome_state < current.outcome_state)):
+            return
+        self._latest_episode = msg
+        self._sync_episode()
+
+    def _reset(self, msg: Bool) -> None:
+        if msg.data and not self._resetting:
+            # Wait for the next RUNNING record even if resetting goes false first.
+            self._reset_floor = self._executor.episode_id if self._executor.episode_id is not None else self._reset_floor
+        self._resetting = msg.data
+        self._sync_episode()
+
+    def _sync_episode(self) -> None:
+        record = self._latest_episode
+        if self._resetting or record is None or record.outcome_state != EpisodeRecord.RUNNING or record.episode_id == self._reset_floor:
+            if self._executor.episode_id is not None:
+                self._clear_episode()
+            return
+        if record.episode_id != self._executor.episode_id:
+            self._clear_episode()
+            self._executor.begin(record.episode_id, Time.from_msg(record.start_time).nanoseconds, self._now())
+
+    def _clear_episode(self) -> None:
+        self._executor.reset(self._now())
+        self._worker_updates.clear()
+        for topics in self._topics.values():
+            self._clear_map(topics)
+            topics.detections.clear()
+            topics.pending_detections.clear()
+        self._observations.publish(_json(dict(episode_id=None, sim_ns=self._now(), frame=self._frame, robots={}, workers={})))
+
+    def _clear_map(self, topics: _RobotTopics) -> None:
+        topics.pending_map = None
+        if topics.map_stamp is not None:
+            empty = OccupancyGrid()
+            empty.header.frame_id = self._frame
+            empty.header.stamp = self.get_clock().now().to_msg()
+            topics.map_pub.publish(empty)
+        topics.map_stamp = None
+        topics.map_revision = 0
+
+    def _action(self, msg: String) -> None:
+        try:
+            self._executor.now_ns = self._now()
+            self._executor.submit(Action.parse(_object(msg.data)))
+        except (ValueError, OverflowError) as exc:
+            self._publish_trace(dict(episode_id=self._executor.episode_id, sim_ns=self._now(), event="rejected", detail="invalid_action", error=str(exc)))
+
+    def _ack(self, msg: String) -> None:
+        try:
+            data = _object(msg.data)
+        except ValueError:
+            return
+        now = self._now()
+        stamp = data.get("applied_ns")
+        if data.get("event") == "worker_applied" and type(stamp) is int and stamp > now:
+            if data.get("episode_id") == self._executor.episode_id and stamp <= now + self._executor.fresh_ns:
+                self._worker_updates.append(data)
+        else:
+            self._executor.audio_ack(data, now)
+
+    def _odom(self, name: str, msg: Odometry) -> None:
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        twist = msg.twist.twist
+        linear, angular = math.hypot(twist.linear.x, twist.linear.y), abs(twist.angular.z)
+        robot = self._executor.robots[name]
+        if self._executor.valid_stamp(stamp, self._now() + self._executor.fresh_ns) and math.isfinite(linear) and math.isfinite(angular) and (robot.velocity is None or stamp > robot.velocity[0]):
+            robot.velocity = (stamp, linear, angular)
+
+    def _map(self, name: str, msg: OccupancyGrid) -> None:
+        topics = self._topics[name]
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        latest = topics.map_stamp if topics.pending_map is None else Time.from_msg(topics.pending_map.header.stamp).nanoseconds
+        if self._executor.valid_stamp(stamp, self._now() + self._executor.fresh_ns) and (latest is None or stamp >= latest):
+            topics.pending_map = msg
+
+    def _detection(self, name: str, msg: SoundDetection) -> None:
+        stamp = Time.from_msg(msg.header.stamp).nanoseconds
+        topics = self._topics[name]
+        key = stamp, msg.event_id
+        if self._executor.valid_stamp(stamp, self._now() + self._executor.fresh_ns) and key not in topics.detections:
+            topics.pending_detections[key] = msg
+
+    def _transform(self, frame: str, time: Time) -> tuple[float, float, float, int] | None:
+        frame = frame.strip("/")
+        if frame == self._frame:
+            return (0.0, 0.0, 0.0, time.nanoseconds)
+        if not frame:
+            return None
+        try:
+            tf = self._tf_buffer.lookup_transform(self._frame, frame, time)
+        except tf2_ros.TransformException:
+            return None
+        return tf.transform.translation.x, tf.transform.translation.y, _yaw(tf.transform.rotation), Time.from_msg(tf.header.stamp).nanoseconds
+
+    def _publish_map(self, topics: _RobotTopics) -> None:
+        msg = topics.pending_map
+        if msg is None:
+            return
+        stamp = Time.from_msg(msg.header.stamp)
+        if stamp.nanoseconds > self._now():
+            return
+        tf = self._transform(msg.header.frame_id, stamp)
+        if tf is None:
+            return
+        x, y, yaw, _ = tf
+        grid = copy.deepcopy(msg)
+        grid.header.frame_id = self._frame
+        origin = grid.info.origin
+        ox, oy = origin.position.x, origin.position.y
+        origin.position.x = x + math.cos(yaw) * ox - math.sin(yaw) * oy
+        origin.position.y = y + math.sin(yaw) * ox + math.cos(yaw) * oy
+        angle = yaw + _yaw(origin.orientation)
+        origin.orientation.x = origin.orientation.y = 0.0
+        origin.orientation.z, origin.orientation.w = math.sin(angle / 2), math.cos(angle / 2)
+        topics.map_pub.publish(grid)
+        topics.map_stamp = stamp.nanoseconds
+        topics.map_revision += 1
+        topics.pending_map = None
+
+    def _heard(self, topics: _RobotTopics, now: int) -> list[dict[str, object]]:
+        for key, msg in sorted(topics.pending_detections.items()):
+            if key[0] > now:
+                break
+            if now - key[0] > self._executor.fresh_ns:
+                del topics.pending_detections[key]
+                continue
+            mic = self._transform(msg.header.frame_id, Time.from_msg(msg.header.stamp))
+            if mic is None:
+                continue
+            x, y, yaw, _ = mic
+            bearing = math.remainder(yaw + msg.azimuth_rad, math.tau) if math.isfinite(msg.azimuth_rad) else None
+            topics.detections[key] = dict(stamp_ns=key[0], event_id=key[1], kind=msg.kind, xy=[x, y], bearing_rad=bearing, level_db=msg.level_db if math.isfinite(msg.level_db) else None, confidence=msg.confidence if math.isfinite(msg.confidence) else None)
+            del topics.pending_detections[key]
+        keys = sorted(topics.detections)[-64:]
+        topics.detections = {key: topics.detections[key] for key in keys}
+        return [dict(topics.detections[key], age_ns=now - key[0]) for key in keys]
+
+    def _publish_trace(self, data: dict[str, object]) -> None:
+        actor = data.get("actor")
+        topics = self._topics.get(actor) if isinstance(actor, str) else None
+        self._trace.publish(_json(dict(data, map_revision=topics.map_revision if topics is not None else None)))
+
+    def _tick(self) -> None:
+        now = self._now()
+        episode = self._executor.episode_id
+        if self._last_tick is not None and now < self._last_tick[0] and episode == self._last_tick[1]:
+            self._reset_floor = episode
+            self._clear_episode()
+        self._last_tick = (now, self._executor.episode_id)
+        pending = self._worker_updates
+        self._worker_updates = []
+        updates = []
+        for update in pending:
+            stamp = update.get("applied_ns")
+            if type(stamp) is int:
+                if stamp <= now:
+                    updates.append((stamp, str(update.get("worker")), update))
+                elif stamp <= now + self._executor.fresh_ns:
+                    self._worker_updates.append(update)
+        for _, _, update in sorted(updates, key=lambda item: item[:2]):
+            self._executor.audio_ack(update, now)
+        self._executor.tick(now)
+        if self._executor.episode_id is None:
+            return
+        robots: dict[str, object] = {}
+        for name, topics in self._topics.items():
+            robot = self._executor.robots[name]
+            if topics.binding is None:
+                continue
+            self._publish_map(topics)
+            pose = self._transform(topics.binding.base_frame, Time())
+            if pose is not None and not max(self._executor.start_ns, now - self._executor.fresh_ns) <= pose[3] <= now:
+                pose = None
+            vel = robot.velocity
+            if vel is not None and (vel[0] > now or now - vel[0] > self._executor.fresh_ns):
+                vel = None
+            heard = self._heard(topics, now)
+            robots[name] = dict(
+                pose=pose, velocity=vel, nav=robot.navigation, role=robot.role, detections=heard, since_detection_ns=heard[-1]["age_ns"] if heard else None,
+                map=dict(topic=topics.map_pub.topic_name, stamp_ns=topics.map_stamp, revision=topics.map_revision) if topics.map_stamp is not None else None,
+            )
+        self._observations.publish(_json(dict(episode_id=self._executor.episode_id, sim_ns=now, start_ns=self._executor.start_ns, remaining_ns=max(0, self._horizon - (now - self._executor.start_ns)), frame=self._frame, robots=robots, workers=self._executor.worker_state)))
+
+    def _send(self, name: str, token: int, action: Action) -> bool:
+        robot = self._topics[name]
+        if robot.binding is None or not robot.client.server_is_ready():
+            return False
+        x, y, yaw = action.target
+        goal = NavigateToPose.Goal()
+        goal.pose.header.frame_id = self._frame
+        goal.pose.header.stamp = self.get_clock().now().to_msg()
+        goal.pose.pose.position.x, goal.pose.pose.position.y = x, y
+        goal.pose.pose.orientation.z, goal.pose.pose.orientation.w = math.sin(yaw / 2), math.cos(yaw / 2)
+        future = robot.client.send_goal_async(goal)
+        future.add_done_callback(functools.partial(self._goal_ack, name, token))
+        return True
+
+    def _goal_ack(self, name: str, token: int, future: Future) -> None:
+        try:
+            handle = future.result()
+        except Exception as exc:
+            # An uncertain delivery retains the slot until the server reports a terminal result.
+            self.get_logger().error(f"{name}: Nav2 goal acknowledgement uncertain: {exc}")
+            return
+        if handle is None:
+            self.get_logger().error(f"{name}: no Nav2 goal acknowledgement")
+            return
+        if not handle.accepted:
+            self._executor.nav_terminal(name, token, "rejected", self._now())
+            return
+        self._handles[token] = handle
+        handle.get_result_async().add_done_callback(functools.partial(self._result, name, token))
+        self._executor.nav_accepted(name, token, self._now())
+
+    def _cancel(self, name: str, token: int) -> bool:
+        handle = self._handles.get(token)
+        if handle is None:
+            return False
+        handle.cancel_goal_async().add_done_callback(functools.partial(self._cancel_ack, name, token))
+        return True
+
+    def _cancel_ack(self, name: str, token: int, future: Future) -> None:
+        try:
+            reply = future.result()
+            if reply is not None and reply.goals_canceling:
+                return
+        except Exception as exc:
+            self.get_logger().warning(f"{name}: Nav2 cancel acknowledgement uncertain: {exc}")
+        self._executor.nav_cancel_rejected(name, token, self._now())
+
+    def _result(self, name: str, token: int, future: Future) -> None:
+        try:
+            reply = future.result()
+            if reply is None:
+                return
+            status = reply.status
+        except Exception as exc:
+            self.get_logger().error(f"{name}: Nav2 result unavailable: {exc}")
+            return
+        terminal = {GoalStatus.STATUS_SUCCEEDED: "succeeded", GoalStatus.STATUS_CANCELED: "canceled", GoalStatus.STATUS_ABORTED: "aborted"}.get(status)
+        if terminal is not None:
+            self._handles.pop(token, None)
+            self._executor.nav_terminal(name, token, terminal, self._now())
+
+    def _set_roles(self, roles: tuple[str, ...]) -> bool:
+        if not self._judge.service_is_ready():
+            return False
+        param = Parameter("task.team_search.listen_only", value=",".join(roles))
+        self._judge.call_async(SetParameters.Request(parameters=[param.to_parameter_msg()])).add_done_callback(self._role_ack)
+        return True
+
+    def _role_ack(self, future: Future) -> None:
+        try:
+            reply = future.result()
+            results = [] if reply is None else reply.results
+            accepted = bool(results) and all(result.successful for result in results)
+        except Exception as exc:
+            self.get_logger().warning(f"Team role acknowledgement unavailable: {exc}")
+            accepted = False
+        self._executor.role_ack(accepted, self._now())
+
+
+def main() -> None:
+    TeamSearchNode.run_main()

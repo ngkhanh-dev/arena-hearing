@@ -485,3 +485,59 @@ tests call the hearing tools against the same subprocesses.
 | `arena_hearing/params.py` | every hearing node parameter and default |
 | `arena_runtime/arena_runtime/launch/hearing/` (Arena) | hearing axis dispatch and the include of `launch/hearing.launch.py` |
 | `arena_runtime/arena_runtime/arena_runtime/hearing/` (Arena) | node-side hearing axis, the single gateway into this package |
+
+## Team schedule executor
+
+For a USAR team schedule, set these arguments in the Arena launch:
+
+```text
+robot.hearing:=call
+robot.hearing.team.enabled:=true
+robot.hearing.policy:=belief
+robot.hearing.belief.standalone.enabled:=true
+robot.mobile.mapping:=slam
+auditory.usar.fixture:=/absolute/path/to/usar_compared_tune/fixture.yaml
+```
+
+Use the `team_search` task mode and the two named Jackals from the tuning fixture.
+The team executor owns `NavigateToPose` for `team.robots` (default
+`jackal_1,jackal_2`). Launch refuses to enable the local hearing driver and the
+team executor together. For an external owner such as explore_lite, leave both
+Hearing owners disabled. `team.workers` defaults to `worker`. If the suite uses
+a deadline other than 300 simulated seconds, set `team.horizon_s` to match it.
+
+The topics below are relative to the task-generator node, normally
+`/arena/env_0/arena_env_node`. The executor starts on a running episode record.
+
+| Topic | Data |
+| --- | --- |
+| `team_search/action` | Policy commands as reliable JSON in `std_msgs/String`. |
+| `team_search/observation` | Latched JSON with episode ID, clock, common frame, remaining time, each robot's pose, velocity, Nav2 state, role, detections and observed map revision, and acknowledged worker state. |
+| `team_search/map/<robot>` | The robot's SLAM occupancy grid in the common frame. Unknown cells are preserved. |
+| `team_search/trace` | Reliable JSON trace with episode, policy, sequence, action, reason, timestamps, map revision and execution outcome. |
+
+For example, after the episode starts, a policy can request a two-second
+listen window using the episode ID and absolute sim nanoseconds:
+
+```json
+{"episode_id":1,"policy":"scripted","sequence":1,"action_id":"listen-at-door","kind":"listen","actor":"jackal_1","at_ns":10000000000,"expires_ns":18000000000,"duration_ns":2000000000,"reason":"sample at observed doorway"}
+```
+
+Use a unique sequence and action ID per policy and episode. Submit all actions
+for a given tick before that tick. The executor orders due actions by time,
+actor and action ID. A `goal` takes `target: [x_m, y_m, yaw_rad]` in the
+observation frame. Choose targets from observed space. A `role` takes
+`role: "listener"` or `"searcher"` and updates the episode judge. `pause` takes
+a worker and `duration_ns`. Its trace gives the request ID to use as `pause_id`
+for an early `resume`. A `call_out` takes a robot. `noop` takes a robot and
+only records the decision. The Auditory command ACK confirms acceptance;
+the worker source ACK reports when propagation changed its working state.
+
+Pose entries are `[x_m, y_m, yaw_rad, stamp_ns]`. Velocity entries are
+`[stamp_ns, linear_mps, angular_radps]`. Missing or stale samples are null.
+A listen window first waits for the terminal Nav2 result and fresh stationary
+odometry. It measures dwell in simulation time and resends the retained goal
+when the window ends. The executor clears actions and observations on episode
+reset and holds a canceled goal's slot until it receives a terminal result.
+Policies and room belief estimators use the observation topics to supply their
+own decisions and may replace each other without changing the executor.

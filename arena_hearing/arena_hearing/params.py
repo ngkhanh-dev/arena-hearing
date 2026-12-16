@@ -186,7 +186,18 @@ class CallGroup(ParamGroup):
     SPEED_WINDOW_S = Param[float]("call.speed_window_s", 0.3, "Window in s over which the call front-end measures source speed.", constraint=Range(lo=0.0, lo_open=True))
 
 
-GROUPS: tuple[type[ParamGroup], ...] = (MapGroup, DiagnosticsGroup, HearingGroup, BeliefGroup, PolicyGroup, DriverGroup, AudioGroup, SeldGroup, SrpGroup, CallGroup)
+class TeamGroup(ParamGroup):
+    ENABLED = Param[bool]("team.enabled", False, "Give the team search executor ownership of NavigateToPose on team.robots.")
+    ROBOTS = Param[str]("team.robots", "jackal_1,jackal_2", "Comma-separated search robot names.")
+    WORKERS = Param[str]("team.workers", "worker", "Comma-separated workers addressable through the USAR audio bridge.")
+    RATE_HZ = Param[float]("team.rate_hz", 20.0, "Team executor update rate in sim Hz.", constraint=Range(lo=0.0, lo_open=True))
+    FRESH_S = Param[float]("team.fresh_s", 0.5, "Maximum age of pose and velocity and the TF wait budget for detections.", constraint=Range(lo=0.0, lo_open=True))
+    STILL_MPS = Param[float]("team.still_mps", 0.02, "Linear speed threshold for stationary listening.", constraint=Range(lo=0.0))
+    STILL_RADPS = Param[float]("team.still_radps", 0.05, "Angular speed threshold for stationary listening.", constraint=Range(lo=0.0))
+    HORIZON_S = Param[float]("team.horizon_s", 300.0, "Episode horizon reported to the schedule policy.", constraint=Range(lo=0.0, lo_open=True))
+
+
+GROUPS: tuple[type[ParamGroup], ...] = (MapGroup, DiagnosticsGroup, HearingGroup, BeliefGroup, PolicyGroup, DriverGroup, TeamGroup, AudioGroup, SeldGroup, SrpGroup, CallGroup)
 
 
 def all_params() -> dict[str, Param[object]]:
@@ -230,6 +241,10 @@ class Configuration:
     @functools.cached_property
     def Driver(self) -> DriverGroup:
         return DriverGroup(self._server)
+
+    @functools.cached_property
+    def Team(self) -> TeamGroup:
+        return TeamGroup(self._server)
 
     @functools.cached_property
     def Audio(self) -> AudioGroup:

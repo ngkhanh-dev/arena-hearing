@@ -96,3 +96,12 @@ def test_the_stop_rule_params_reach_the_search_driver() -> None:
 def test_the_listen_speed_params_reach_the_search_driver() -> None:
     params = _driver_params(**{"robot.hearing.driver.listen_speed.enabled": "true", "robot.hearing.driver.listen_speed.mps": "0.1"})
     assert (params["driver.listen_speed.enabled"], params["driver.listen_speed.mps"]) == (True, 0.1)
+
+def test_team_search_owns_navigation_only_when_enabled() -> None:
+    assert "hearing_team_search" not in _executables()
+    assert _executables(**{"robot.hearing.team.enabled": "true"}) == ["hearing_belief_node", "hearing_policy", "hearing_team_search"]
+
+
+def test_launch_rejects_both_hearing_navigation_owners() -> None:
+    with pytest.raises(ValueError, match="both claim NavigateToPose"):
+        _executables(**{"robot.hearing.team.enabled": "true", "robot.hearing.driver.enabled": "true"})

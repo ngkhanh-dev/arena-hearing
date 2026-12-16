@@ -16,6 +16,8 @@ COSTMAP_FILTER_INFO = "hearing/costmap_filter_info"
 SPEED_LIMIT = "hearing/speed_limit"
 SEARCH_STATE = "hearing/search_state"
 LISTEN_SPEED = "hearing/listen_speed"
+TEAM_TRACE = "team_search/trace"
+TEAM_OBSERVATION = "team_search/observation"
 NAVIGATE_TO_POSE = "navigate_to_pose"
 
 type RecordedTopicRow = tuple[str, str, str, bool, bool, bool, bool, int, bool]
@@ -44,5 +46,7 @@ def recorded_topics(frontends: tuple[str, ...]) -> tuple[RecordedTopicRow, ...]:
         ("hearing_policy_state", f"{{ns}}/{POLICY_STATE}", "std_msgs/msg/String", True, False, False, True, 0, True),
         ("hearing_speed_limit", f"{{ns}}/{SPEED_LIMIT}", "nav2_msgs/msg/SpeedLimit", True, False, False, True, 0, True),
         ("hearing_search_state", f"{{ns}}/{SEARCH_STATE}", "std_msgs/msg/String", True, False, True, True, 0, True),
+        ("hearing_team_trace", f"{{tg}}/arena_env_node/{TEAM_TRACE}", "std_msgs/msg/String", False, False, False, True, 100, True),
+        ("hearing_team_observation", f"{{tg}}/arena_env_node/{TEAM_OBSERVATION}", "std_msgs/msg/String", False, False, True, True, 0, True),
         ("hearing_slam_map", f"{{ns}}/{MAP}", "nav_msgs/msg/OccupancyGrid", True, False, True, True, 0, True),
     )
