@@ -58,6 +58,7 @@ class _RobotTopics:
     pending_map: OccupancyGrid | None = None
     map_stamp: int | None = None
     map_revision: int = 0
+    detection_sequence: int = 0
     detections: dict[tuple[int, str], dict[str, object]] = field(default_factory=dict)
     pending_detections: dict[tuple[int, str], SoundDetection] = field(default_factory=dict)
 
@@ -134,6 +135,7 @@ class TeamSearchNode(ArenaMixinNode):
             topics.subs.clear()
             topics.binding = binding
             self._clear_map(topics)
+            topics.detection_sequence = 0
             topics.detections.clear()
             topics.pending_detections.clear()
             robot = self._executor.robots[name]
@@ -177,6 +179,7 @@ class TeamSearchNode(ArenaMixinNode):
         self._worker_updates.clear()
         for topics in self._topics.values():
             self._clear_map(topics)
+            topics.detection_sequence = 0
             topics.detections.clear()
             topics.pending_detections.clear()
         self._observations.publish(_json(dict(episode_id=None, sim_ns=self._now(), frame=self._frame, robots={}, workers={})))
@@ -282,7 +285,10 @@ class TeamSearchNode(ArenaMixinNode):
                 continue
             x, y, yaw, _ = mic
             bearing = math.remainder(yaw + msg.azimuth_rad, math.tau) if math.isfinite(msg.azimuth_rad) else None
-            topics.detections[key] = dict(stamp_ns=key[0], event_id=key[1], kind=msg.kind, xy=[x, y], bearing_rad=bearing, level_db=msg.level_db if math.isfinite(msg.level_db) else None, confidence=msg.confidence if math.isfinite(msg.confidence) else None)
+            # The bus uses simulator source IDs for deduplication. Policy IDs
+            # identify observations within one robot and episode only.
+            topics.detection_sequence += 1
+            topics.detections[key] = dict(stamp_ns=key[0], event_id=f"detection:{topics.detection_sequence}", kind=msg.kind, xy=[x, y], bearing_rad=bearing, level_db=msg.level_db if math.isfinite(msg.level_db) else None, confidence=msg.confidence if math.isfinite(msg.confidence) else None)
             del topics.pending_detections[key]
         keys = sorted(topics.detections)[-64:]
         topics.detections = {key: topics.detections[key] for key in keys}

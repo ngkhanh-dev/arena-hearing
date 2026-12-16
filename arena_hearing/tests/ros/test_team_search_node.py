@@ -117,15 +117,16 @@ def test_team_startup_stationary_listen_audio_and_reset(loop: asyncio.AbstractEv
         m.info.origin.orientation.w = 1.0
         m.data = [0, -1]
         grid.publish(m)
-        detection.publish(SoundDetection(header=m.header, robot="jackal_1", kind="onset", event_id="onset1", azimuth_rad=0.25))
+        detection.publish(SoundDetection(header=m.header, robot="jackal_1", kind="onset", event_id="environment:caller_1", azimuth_rad=0.25))
         wait(lambda: node._topics["jackal_1"].pending_map is not None and bool(node._topics["jackal_1"].pending_detections))
         send("goal", 1, NS, target=[3.0, 2.0, 0.0])
         advance(1_100_000_000)
-        wait(lambda: len(goals) == 1 and any(row["detail"] == "nav_accepted" for row in trace))
+        wait(lambda: len(goals) == 1 and any(row.get("detail") == "nav_accepted" for row in trace))
         wait(lambda: bool(observations) and bool(maps))
         observed = observations[-1]["robots"]["jackal_1"]
         assert observed["pose"][0] == 2.0
         assert observed["detections"][-1]["bearing_rad"] == 0.25
+        assert observed["detections"][-1]["event_id"] == "detection:1"
         assert maps[-1].header.frame_id == "map" and maps[-1].info.origin.position.x == 2.0
         assert list(maps[-1].data) == [0, -1]
         send("role", 2, 1_200_000_000, role="listener")

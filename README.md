@@ -534,7 +534,8 @@ only records the decision. The Auditory command ACK confirms acceptance;
 the worker source ACK reports when propagation changed its working state.
 
 Pose entries are `[x_m, y_m, yaw_rad, stamp_ns]`. Velocity entries are
-`[stamp_ns, linear_mps, angular_radps]`. Missing or stale samples are null.
+`[stamp_ns, linear_mps, angular_radps]`. Missing or stale pose and velocity samples are null. Detection IDs are scoped
+to one robot and episode.
 A listen window first waits for the terminal Nav2 result and fresh stationary
 odometry. It measures dwell in simulation time and resends the retained goal
 when the window ends. The executor clears actions and observations on episode
