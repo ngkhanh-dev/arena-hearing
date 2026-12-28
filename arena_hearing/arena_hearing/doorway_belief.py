@@ -165,6 +165,9 @@ class DoorwayGraph:
         rooms: tuple[Mapping[str, object], ...], doors: tuple[Mapping[str, object], ...], frontiers: tuple[Mapping[str, object], ...], label: str,
     ) -> None:
         self.occupancy = occupancy
+        # V6 and V7 use the observed room adjacency before portal anchoring.
+        self.observed_doors = doors
+        self.frontier_rooms = frozenset(str(row["room_id"]) for row in frontiers)
         if self.occupancy.ndim != 2 or not np.isin(self.occupancy, [-1, 0, 100]).all():
             raise ValueError(f"{label}: expected a 2D occupancy array with values -1, 0 and 100")
         self.resolution_m = resolution_m
