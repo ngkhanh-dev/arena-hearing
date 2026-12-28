@@ -199,8 +199,15 @@ class Executor:
 
     def tick(self, now_ns: int) -> None:
         self.now_ns = now_ns
-        due = sorted((action for action in self._queue if action.at_ns <= now_ns), key=lambda a: (a.at_ns, a.actor, a.action_id, a.policy, a.sequence))
-        self._queue[:] = [action for action in self._queue if action.at_ns > now_ns]
+
+        def ready(action: Action) -> bool:
+            # Queue short absolute windows on the audio timeline ahead of
+            # time. The wire timestamp still specifies the start of silence.
+            lead = NS if action.kind == "pause" and action.policy == "fixed_quiet_period" else 0
+            return action.at_ns <= now_ns + lead
+
+        due = sorted((action for action in self._queue if ready(action)), key=lambda a: (a.at_ns, a.actor, a.action_id, a.policy, a.sequence))
+        self._queue[:] = [action for action in self._queue if not ready(action)]
         for action in due:
             self._dispatch(action, self._listening.pop((action.policy, action.action_id), ()))
         for name, robot in sorted(self.robots.items()):
@@ -208,6 +215,9 @@ class Executor:
         self._roles()
         for ident, request in tuple(self._audio.items()):
             if now_ns >= request.action.expires_ns:
+                # Allow delayed source ACKs, but never resend an expired command.
+                if request.action.policy == "fixed_quiet_period" and now_ns < request.action.expires_ns + self.fresh_ns:
+                    continue
                 if request.accepted is None:
                     self._event(request.action, "rejected", "audio_ack_timeout")
                 del self._audio[ident]
@@ -250,9 +260,12 @@ class Executor:
                     self._event(robot.goal, "ended", "superseded")
                 robot.goal, robot.goal_started = action, False
                 self._cancel(name, robot)
-            elif robot.listen is not None:
-                self._event(action, "rejected", "listen_busy")
             else:
+                if robot.listen is not None and self.now_ns >= robot.listen.expires_ns:
+                    self._listen(name, robot, robot.listen)
+                if robot.listen is not None:
+                    self._event(action, "rejected", "listen_busy")
+                    return
                 robot.listen = action
                 robot.brake_ns = self.now_ns
                 self._cancel(name, robot)
@@ -299,6 +312,8 @@ class Executor:
         elif robot.still_since is not None:
             robot.still_since = None
             self._event(listen, "interrupted", "stationarity_lost")
+            if listen.policy == "fixed_quiet_period":
+                robot.listen_started = False
         if robot.listen is not None and self.now_ns >= listen.expires_ns:
             self._event(listen, "ended" if robot.listen_started else "rejected", "listen_deadline")
             robot.listen = None
@@ -408,7 +423,7 @@ class Executor:
             ident = data.get("request_id")
             accepted = data.get("accepted")
             request = self._audio.get(ident) if isinstance(ident, str) else None
-            if request is None or request.accepted is not None or now_ns >= request.action.expires_ns or type(accepted) is not bool:
+            if request is None or request.accepted is not None or (now_ns >= request.action.expires_ns and request.action.policy != "fixed_quiet_period") or type(accepted) is not bool:
                 return
             request.accepted = accepted
             scheduled = data.get("scheduled_ns")
@@ -436,7 +451,7 @@ class Executor:
                     if request is None or request.accepted is False or request.applied_ns is not None:
                         continue
                     action = request.action
-                    if action.actor != worker or action.kind != kind or not action.at_ns <= stamp <= now_ns < action.expires_ns:
+                    if action.actor != worker or action.kind != kind or not action.at_ns <= stamp < action.expires_ns or (now_ns >= action.expires_ns and action.policy != "fixed_quiet_period"):
                         continue
                     request.applied_ns = stamp
                     self._confirm_audio_application(request)

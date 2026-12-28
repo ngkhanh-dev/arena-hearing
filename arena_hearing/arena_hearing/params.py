@@ -188,7 +188,9 @@ class CallGroup(ParamGroup):
 
 class TeamGroup(ParamGroup):
     ENABLED = Param[bool]("team.enabled", False, "Give the team search executor ownership of NavigateToPose on team.robots.")
-    POLICY = Param[str]("team.policy", "external", "Action producer: external or closed_form.")
+    POLICY = Param[str]("team.policy", "external", "Action producer: external, closed_form or fixed_quiet_period.")
+    FIXED_BUDGET = Param[int]("team.fixed_quiet_period.budget_ns", -1, "Frozen reference paused worker nanoseconds.")
+    FIXED_REFERENCE = Param[str]("team.fixed_quiet_period.reference", "", "Reference run and fixture identifier.")
     CLOSED_FORM_RESOLUTION = Param[float]("team.closed_form.resolution_m", 0.2, "Shared observed lattice resolution.", constraint=Range(lo=0.0, lo_open=True))
     CLOSED_FORM_SPEED = Param[float]("team.closed_form.speed_mps", 0.5, "Reference cruise speed.", constraint=Range(lo=0.0, lo_open=True))
     CLOSED_FORM_BRAKING = Param[float]("team.closed_form.braking_mps2", 1.0, "Reference braking acceleration.", constraint=Range(lo=0.0, lo_open=True))

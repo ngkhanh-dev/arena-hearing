@@ -211,6 +211,7 @@ def decide(
     listeners: tuple[Listener, ...],
     workers: tuple[Worker, ...],
     nav: dict[str, np.ndarray],
+    *, rank_only: bool = False,
 ) -> Decision:
     conf, graph = belief.conf, geometry.graph
     mass = belief.intensity(found)
@@ -223,7 +224,7 @@ def decide(
     unknown_entry = float(np.min(known[geometry.frontier], initial=np.inf))
     distances = np.append(known, unknown_entry)
     rooms = rank_rooms(graph.room_names, mass, distances, conf.speed)
-    if not rooms:
+    if rank_only or not rooms:
         return Decision((), (), (), rooms)
     masks = [(graph.room_names == row.name) for row in rooms]
     fields = {r.name: graph.routes(r.xy, conf.door_loss_db)[0] for r in listeners}

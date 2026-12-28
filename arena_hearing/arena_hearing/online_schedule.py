@@ -9,6 +9,7 @@ import numpy as np
 
 from arena_hearing.closed_form import Decision, Detection, Listener, Pause, Room, Settings, TeamBelief, Worker, decide
 from arena_hearing.doorway_belief import XY
+from arena_hearing.fixed_quiet import FIXED, PERIOD, QuietPlan
 from arena_hearing.observed_rooms import Grid, ObservedRooms, fuse
 from arena_hearing.team_schedule import NS, Action, ListeningWindow
 
@@ -51,9 +52,28 @@ class Schedule:
     def __post_init__(self) -> None:
         self.belief = TeamBelief(self.conf)
 
+    fixed: QuietPlan | None = None
+
+    @property
+    def policy(self) -> str:
+        return FIXED if self.fixed else POLICY
+
+    def quiet_actions(self, robots: list[str], worker: str) -> list[Action]:
+        if self.fixed is None:
+            return []
+        actions = []
+        for left, right in self.fixed.windows(self.start):
+            # Reserve braking time before the absolute window. Never slide
+            # a late window to line up with detections or Nav2 callbacks.
+            brake = max(self.start, left - min(NS, PERIOD - self.fixed.dwell))
+            for name in sorted(robots):
+                actions.append(self.action(name, "listen", brake, right, "fixed team quiet", duration_ns=right-brake))
+            actions.append(self.action(worker, "pause", left, right, "fixed team quiet", duration_ns=right-left))
+        return actions
+
     def action(self, actor: str, kind: str, now: int, expiry: int, reason: str, **fields: object) -> Action:
         self.sequence += 1
-        return Action.parse(dict(episode_id=self.episode, sequence=self.sequence, action_id=f"{self.sequence:08d}", policy=POLICY, actor=actor, at_ns=now, expires_ns=expiry, kind=kind, reason=reason, **fields))
+        return Action.parse(dict(episode_id=self.episode, sequence=self.sequence, action_id=f"{self.sequence:08d}", policy=self.policy, actor=actor, at_ns=now, expires_ns=expiry, kind=kind, reason=reason, **fields))
 
     def seen_event(self, event: dict[str, object]) -> None:
         if event.get("episode_id") != self.episode:
@@ -71,7 +91,7 @@ class Schedule:
                             request.accepted = True
             elif who in self.paused_from:
                 self.paused_ns[who] = self.paused_ns.get(who, 0) + max(0, stamp - self.paused_from.pop(who))
-        if event.get("policy") != POLICY:
+        if event.get("policy") != self.policy:
             return
         action_id = event.get("action_id")
         if event.get("kind") == "pause" and isinstance(action_id, str) and (pause := self.guarded_pauses.get(action_id)) is not None:
@@ -160,10 +180,10 @@ class Schedule:
             return actions, None
         nav = {r.name: geometry.distances(r.xy) for r in listeners}
         missing = self.belief.update(now / NS, listeners, workers, detections)
-        decision = decide(geometry, self.belief, self.found, now / NS, remaining / NS, listeners, workers, nav) if not self.pending else Decision((), (), (), ())
+        decision = decide(geometry, self.belief, self.found, now / NS, remaining / NS, listeners, workers, nav, rank_only=self.fixed is not None) if not self.pending else Decision((), (), (), ())
         diagnostics: dict[str, object] = dict(
-            event="closed_form_decision",
-            policy=POLICY,
+            event=f"{self.policy}_decision",
+            policy=self.policy,
             episode_id=self.episode,
             sim_ns=now,
             remaining_callers=max(self.conf.caller_prior - self.found, 0),
@@ -188,7 +208,8 @@ class Schedule:
             (float(np.min(nav[robot.name][safe_approaches], initial=np.inf)), robot.role != "listener", robot.name)
             for robot in listeners if robot.name not in assigned
         )
-        assigned.update(name for _, _, name in staging[: max(0, len(listeners) - 1 - len(assigned))])
+        if self.fixed is None:
+            assigned.update(name for _, _, name in staging[: max(0, len(listeners) - 1 - len(assigned))])
         roles = {robot.name: "listener" if robot.name in assigned else "searcher" for robot in listeners}
         diagnostics["roles"] = roles
         for robot in listeners:

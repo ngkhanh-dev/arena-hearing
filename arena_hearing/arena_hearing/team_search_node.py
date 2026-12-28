@@ -34,6 +34,7 @@ from arena_hearing.closed_form import Detection, Listener, Settings, Worker
 from arena_hearing.constants import MAP, NAVIGATE_TO_POSE, STATE_RESETTING, STATE_ROBOTS, TEAM_OBSERVATION, TEAM_TRACE, call_coverage, detections
 from arena_hearing.observed_rooms import Grid
 from arena_hearing.variant import ARM
+from arena_hearing.fixed_quiet import FIXED, HORIZON, QuietPlan
 from arena_hearing.online_schedule import POLICY, Schedule
 from arena_hearing.params import Configuration, Frontend
 from arena_hearing.team_schedule import NS, Action, Executor, Robot
@@ -81,10 +82,10 @@ class TeamSearchNode(ArenaMixinNode):
         self._frame = config.Map.FRAME.value
         self._horizon = int(team.HORIZON_S.value * NS)
         self._policy_name = team.POLICY.value
-        if self._policy_name not in ("external", POLICY):
+        if self._policy_name not in ("external", POLICY, FIXED):
             raise ValueError(f"Unknown team.policy: {self._policy_name}")
-        if self._policy_name == POLICY and self._frontend is not Frontend.CALL:
-            raise ValueError("closed_form requires the call frontend and its valid audio coverage")
+        if self._policy_name in (POLICY, FIXED) and self._frontend is not Frontend.CALL:
+            raise ValueError("team schedule requires the call frontend and its valid audio coverage")
         self._schedule: Schedule | None = None
         self._worker_frames: dict[str, str] = {}
         self._policy_resolution = team.CLOSED_FORM_RESOLUTION.value
@@ -114,6 +115,11 @@ class TeamSearchNode(ArenaMixinNode):
         workers = frozenset(team.WORKERS.value.replace(",", " ").split())
         if not names or workers.intersection(names):
             raise ValueError("team.robots must name search robots and be disjoint from team.workers")
+        self._fixed = None
+        if self._policy_name == FIXED:
+            if len(names) != 2 or len(workers) != 1 or self._horizon != HORIZON:
+                raise ValueError("fixed_quiet_period requires two searchers, one worker and 300 s")
+            self._fixed = QuietPlan(team.FIXED_BUDGET.value, team.FIXED_REFERENCE.value)
         self._executor = Executor(
             {name: Robot(available=False) for name in names},
             workers,
@@ -136,7 +142,7 @@ class TeamSearchNode(ArenaMixinNode):
         self.create_subscription(Bool, self._topic(STATE_RESETTING), self._reset, qos.latched())
         self.create_subscription(String, self._topic("team_search/action"), self._action, qos.reliable(100))
         self.create_subscription(String, self._topic("usar/audio/ack"), self._ack, qos.reliable(100))
-        if self._policy_name == POLICY:
+        if self._policy_name in (POLICY, FIXED):
             self.create_subscription(String, self._topic("team_search/progress"), self._closed_form_progress, qos.latched())
         self.create_timer(1.0 / team.RATE_HZ.value, self._tick)
 
@@ -153,7 +159,7 @@ class TeamSearchNode(ArenaMixinNode):
 
     def _fleet(self, msg: RobotFleet) -> None:
         bindings = {binding.name: binding for binding in robot_bindings(msg)}
-        if self._policy_name == POLICY:
+        if self._policy_name in (POLICY, FIXED):
             self._worker_frames = {name: bindings[name].base_frame for name in self._executor.workers if name in bindings}
         for name, topics in self._topics.items():
             binding = bindings.get(name)
@@ -179,7 +185,7 @@ class TeamSearchNode(ArenaMixinNode):
                     *(self.create_subscription(Odometry, topic, functools.partial(self._odom, name), qos_profile_sensor_data) for topic in binding.odom_topics),
                 ]
 
-                if self._policy_name == POLICY:
+                if self._policy_name in (POLICY, FIXED):
                     topics.subs.append(self.create_subscription(String, self._topic(call_coverage(name)), functools.partial(self._closed_form_audio, name), qos.reliable(10)))
 
     def _episode(self, msg: EpisodeRecord) -> None:
@@ -205,14 +211,23 @@ class TeamSearchNode(ArenaMixinNode):
         if record.episode_id != self._executor.episode_id:
             self._clear_episode()
             self._executor.begin(record.episode_id, Time.from_msg(record.start_time).nanoseconds, self._now())
-            if self._policy_name == POLICY:
-                self._schedule = Schedule(record.episode_id, self._executor.start_ns, self._schedule_settings, self._policy_resolution, self._occupied)
+            if self._policy_name in (POLICY, FIXED):
+                self._schedule = Schedule(record.episode_id, self._executor.start_ns, self._schedule_settings, self._policy_resolution, self._occupied, fixed=self._fixed)
+                if self._fixed:
+                    plan = self._fixed
+                    self._publish_trace(dict(
+                        event="fixed_quiet_period_plan", episode_id=record.episode_id,
+                        arm=self._schedule_settings.arm, reference=plan.reference, start_ns=self._schedule.start,
+                        budget_ns=plan.budget_ns, dwell_ns=plan.dwell, windows=plan.windows(self._schedule.start),
+                    ))
+                    for action in self._schedule.quiet_actions(list(self._executor.robots), next(iter(self._executor.workers))):
+                        self._executor.submit(action)
 
     def _clear_episode(self) -> None:
         now = self._now()
         if self._schedule is not None:
-            workers = self._schedule.budget(now)
-            self._publish_trace(dict(event="closed_form_budget", episode_id=self._schedule.episode, policy=POLICY, sim_ns=now, worker_seconds=workers, total_worker_seconds=sum(workers.values())))
+            workers = self._schedule.budget(min(now, self._schedule.start + self._horizon))
+            self._publish_trace(dict(event=f"{self._policy_name}_budget", start_ns=self._schedule.start, episode_id=self._schedule.episode, policy=self._policy_name, sim_ns=now, worker_seconds=workers, total_worker_seconds=sum(workers.values())))
             self._schedule = None
         self._executor.reset(now)
         self._worker_updates.clear()
@@ -237,8 +252,8 @@ class TeamSearchNode(ArenaMixinNode):
     def _action(self, msg: String) -> None:
         try:
             self._executor.now_ns = self._now()
-            if self._policy_name == POLICY:
-                raise ValueError("the closed_form policy owns the action ingress")
+            if self._policy_name in (POLICY, FIXED):
+                raise ValueError("the team schedule owns the action ingress")
             self._executor.submit(Action.parse(_object(msg.data)))
         except (ValueError, OverflowError) as exc:
             self._publish_trace(dict(episode_id=self._executor.episode_id, sim_ns=self._now(), event="rejected", detail="invalid_action", error=str(exc)))
@@ -317,7 +332,7 @@ class TeamSearchNode(ArenaMixinNode):
         origin.orientation.x = origin.orientation.y = 0.0
         origin.orientation.z, origin.orientation.w = math.sin(angle / 2), math.cos(angle / 2)
         topics.map_pub.publish(grid)
-        if self._policy_name == POLICY and grid.info.width and grid.info.height:
+        if self._policy_name in (POLICY, FIXED) and grid.info.width and grid.info.height:
             topics.observed = Grid(np.asarray(grid.data).reshape(grid.info.height, grid.info.width), (origin.position.x, origin.position.y), grid.info.resolution, angle)
         topics.map_stamp = stamp.nanoseconds
         topics.map_revision += 1
