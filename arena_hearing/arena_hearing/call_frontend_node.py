@@ -70,7 +70,7 @@ class CallFrontendNode(ArenaMixinNode):
     def __init__(self) -> None:
         super().__init__("call_frontend")
         self.conf = Configuration(self)
-        self._spherical = self.conf.Team.POLICY.value == "closed_form"
+        self._spherical = self.conf.Team.POLICY.value in ("closed_form", "fixed_quiet_period")
         self._audio_qos = qos.reliable(200) if self.conf.Audio.RELIABLE_ENABLED.value else qos.best_effort(200)
         c = self.conf.Call
         self._moving_mps = c.MOVING_MPS.value
