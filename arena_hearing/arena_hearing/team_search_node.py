@@ -388,7 +388,7 @@ class TeamSearchNode(ArenaMixinNode):
             return
         schedule = self._schedule
         count, elapsed = row.get("found_count"), row.get("elapsed_s")
-        if schedule is not None and row.get("event") == "found" and type(count) is int and isinstance(elapsed, (int, float)):
+        if schedule is not None and row.get("event") in ("found", "found_all") and type(count) is int and isinstance(elapsed, (int, float)):
             if 0 <= elapsed <= (self._now()-schedule.start+self._executor.fresh_ns)/NS:
                 schedule.found = max(schedule.found, count)
 
