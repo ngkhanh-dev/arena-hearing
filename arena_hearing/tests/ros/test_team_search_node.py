@@ -203,7 +203,10 @@ def test_closed_form_adapter_carries_both_ends_of_audio_coverage(loop: asyncio.A
         topics = node._topics["jackal_1"]
         topics.binding = SimpleNamespace(base_frame="base")
         topics.still_from_ns = 10_200_000_000
-        node._schedule = SimpleNamespace(step=capture, geometry=None)
+        node._schedule = SimpleNamespace(step=capture, geometry=None, found=1, start=9 * NS)
+        # A depth-one progress subscription can receive only the final count.
+        node._closed_form_progress(String(data=json.dumps(dict(event="found_all", found_count=2, elapsed_s=2.0))))
+        assert node._schedule.found == 2
         node._closed_form_audio("jackal_1", String(data=json.dumps([10 * NS, 10_600_000_000])))
         node._tick()
         listener, = received
