@@ -80,12 +80,13 @@ class Routes:
         self.poses = poses
         self.start = {lid: graph.room_names[graph._cell_index[graph._cell_at(xy)]] for lid, xy in poses.items()}
         adjacency = defaultdict(list)
-        self.frontier = set()
-        for opening in graph.openings:
-            if opening.frontier:
-                self.frontier.add(opening.room)
-            elif opening.partner is not None:
-                adjacency[opening.room].append((graph.openings[opening.partner].room, opening.xy))
+        self.frontier = graph.frontier_rooms
+        for door in graph.observed_doors:
+            sides = door["observed_room_ids"]
+            if len(sides) == 2:
+                a, b = sides
+                adjacency[a].append((b, door["center_xy_m"]))
+                adjacency[b].append((a, door["center_xy_m"]))
         self.paths = {lid: possible_paths(adjacency, room) for lid, room in self.start.items()}
         self.direct = {}
         self.trails = {}
