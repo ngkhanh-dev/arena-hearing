@@ -11,6 +11,7 @@ from scipy.special import expit, logsumexp
 
 from arena_hearing.doorway_belief import XY, DoorwayGraph, RouteField
 from arena_hearing.observed_rooms import ObservedRooms
+from arena_hearing.room_likelihood import BearingHistory
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class Settings:
     call_window: float = 2.0
     clearance: float = 0.27
     allow_cue: bool = True
+    arm: str = ""
 
 
 @dataclass(frozen=True)
@@ -78,6 +80,7 @@ def probability(margin_db: np.ndarray, moving: bool, conf: Settings) -> np.ndarr
 class TeamBelief:
     def __init__(self, conf: Settings) -> None:
         self.conf = conf
+        self.history = BearingHistory(conf.arm) if conf.arm else None
         self.graph: DoorwayGraph | None = None
         self.log_mass = np.zeros(1)
         self.last_time: float | None = None
@@ -115,6 +118,9 @@ class TeamBelief:
                 if self.last_call is not None:
                     self.gaps.append(row.stamp - self.last_call)
                 self.last_call = row.stamp
+            if self.history is not None:
+                self.history.update(graph, row, self.log_mass)
+                continue
             field, _ = graph.routes(row.xy, self.conf.door_loss_db)
             p = probability(margin(field, row.xy, False, workers, frozenset(), self.conf), False, self.conf)
             valid = np.isfinite(field.heading_rad)

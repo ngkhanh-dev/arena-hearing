@@ -306,3 +306,23 @@ def test_acknowledged_pause_is_resumed_once_when_the_listener_moves(source_proof
     run.tick(1_510_000_000, speed=1.0)
     assert [command["operation"] for command in run.wire] == ["pause", "resume"]
     assert not run.policy.step(1_520_000_000, 10 * NS, {}, (), (), ())[0]
+
+
+@pytest.mark.parametrize("arm", ("v6b", "v6c", "v7a", "v7b", "v8a", "v8b", "v8c", "v8d"))
+def test_h1_room_update_uses_valid_views_once(arm: str) -> None:
+    geo = room_map()
+    belief = TeamBelief(Settings(arm=arm))
+    belief.set_graph(geo.graph)
+    rows = (
+        Detection("a", (1.125, 1.625), 0, 1, "a1"),
+        Detection("b", (4.625, 1.625), math.pi, 1.1, "b1"),
+        Detection("a", (1.125, 1.625), 0.01, 5, "a2"),
+        Detection("b", (0, 0), 0, 6, "missing"),
+    )
+    belief.update(7, (), (), rows)
+    belief.update(7, (), (), rows)
+    assert belief.history is not None
+    assert belief.history.used == 3
+    assert belief.history.skipped == 1
+    assert np.ptp(belief.log_mass) > 0
+    assert belief.intensity(0).sum() == pytest.approx(2)

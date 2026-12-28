@@ -29,6 +29,7 @@ from arena_hearing.constants import call_coverage, detections, hearing_heartbeat
 from arena_hearing.doa import frame_positions
 from arena_hearing.fleet import HEARTBEAT_TYPE, REFUSAL_LOG_EVERY, FleetRobots, heartbeat
 from arena_hearing.params import Configuration, Frontend
+from arena_hearing.spherical import measure
 from arena_hearing.srp_frontend_node import ONSET_KIND, onset_confidence
 
 HEARTBEAT_PERIOD_S = 0.1
@@ -40,6 +41,7 @@ class _Pipeline:
     raw: BlockStream
     sensitivity_dbfs_at_94_dbspl: float
     motor: BlockStream | None = None
+    frames: deque = attrs.field(factory=lambda: deque(maxlen=100))
 
 
 @attrs.define(eq=False)
@@ -68,6 +70,7 @@ class CallFrontendNode(ArenaMixinNode):
     def __init__(self) -> None:
         super().__init__("call_frontend")
         self.conf = Configuration(self)
+        self._spherical = self.conf.Team.POLICY.value == "closed_form"
         self._audio_qos = qos.reliable(200) if self.conf.Audio.RELIABLE_ENABLED.value else qos.best_effort(200)
         c = self.conf.Call
         self._moving_mps = c.MOVING_MPS.value
@@ -184,7 +187,20 @@ class CallFrontendNode(ArenaMixinNode):
         self._track(robot, msg, stamp_ns / NS_PER_S)
         block = data.reshape(n, ch) if msg.interleaved else data.reshape(ch, n).T
         for block_ns, chunk in pipe.raw.push(stamp_ns, block):
+            if self._spherical:
+                pipe.frames.append((block_ns, chunk.copy(), robot.yaw))
             for onset in pipe.detector.push(block_ns, chunk, robot.moving, robot.yaw):
+                if self._spherical:
+                    frames = [f for f in pipe.frames if onset.stamp_ns - NS_PER_S // 10 <= f[0] < onset.stamp_ns + 9 * NS_PER_S // 10]
+                    if len(frames) != 50:
+                        robot.n_no_bearing += 1
+                        continue
+                    try:
+                        heading = measure(np.concatenate([f[1] for f in frames]), pipe.detector.mics, frames[5][2])
+                    except ValueError:
+                        robot.n_no_bearing += 1
+                        continue
+                    onset = attrs.evolve(onset, heading_rad=heading)
                 self._publish(robot, pipe, onset)
         end_ns = stamp_ns+n*NS_PER_S//fs
         previous = robot.coverage_ns

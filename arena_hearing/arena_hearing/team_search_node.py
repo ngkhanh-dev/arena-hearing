@@ -33,6 +33,7 @@ from std_msgs.msg import Bool, String
 from arena_hearing.closed_form import Detection, Listener, Settings, Worker
 from arena_hearing.constants import MAP, NAVIGATE_TO_POSE, STATE_RESETTING, STATE_ROBOTS, TEAM_OBSERVATION, TEAM_TRACE, call_coverage, detections
 from arena_hearing.observed_rooms import Grid
+from arena_hearing.variant import ARM
 from arena_hearing.online_schedule import POLICY, Schedule
 from arena_hearing.params import Configuration, Frontend
 from arena_hearing.team_schedule import NS, Action, Executor, Robot
@@ -89,7 +90,7 @@ class TeamSearchNode(ArenaMixinNode):
         self._policy_resolution = team.CLOSED_FORM_RESOLUTION.value
         self._occupied = config.Map.OCCUPIED_THRESHOLD.value
         self._schedule_settings = Settings(
-            speed=team.CLOSED_FORM_SPEED.value, braking=team.CLOSED_FORM_BRAKING.value, pause_cost=team.CLOSED_FORM_PAUSE_COST.value,
+            arm=ARM, speed=team.CLOSED_FORM_SPEED.value, braking=team.CLOSED_FORM_BRAKING.value, pause_cost=team.CLOSED_FORM_PAUSE_COST.value,
             call_db=team.CLOSED_FORM_CALL_DB.value, ambient_db=team.CLOSED_FORM_AMBIENT_DB.value, ego_db=team.CLOSED_FORM_EGO_DB.value,
             worker_db=team.CLOSED_FORM_WORKER_DB.value, door_loss_db=team.CLOSED_FORM_DOOR_LOSS.value, midpoint_db=team.CLOSED_FORM_MIDPOINT.value,
             width_db=team.CLOSED_FORM_WIDTH.value, moving_gate_db=team.CLOSED_FORM_MOVING_GATE.value, tau=team.CLOSED_FORM_TAU.value,
@@ -326,13 +327,21 @@ class TeamSearchNode(ArenaMixinNode):
         for key, msg in sorted(topics.pending_detections.items()):
             if key[0] > now:
                 break
-            if now - key[0] > self._executor.fresh_ns:
+            # Detector accumulates 75 frames of 20 ms after the onset.
+            allowance = 2 * NS if self._schedule is not None else 0
+            if now - key[0] > self._executor.fresh_ns + allowance:
                 del topics.pending_detections[key]
                 continue
-            mic = self._transform(msg.header.frame_id, Time.from_msg(msg.header.stamp))
+            frame = msg.header.frame_id
+            map_heading = frame.strip("/") == self._frame and self._schedule is not None
+            if map_heading and topics.binding is not None:
+                frame = topics.binding.base_frame
+            mic = self._transform(frame, Time.from_msg(msg.header.stamp))
             if mic is None:
                 continue
             x, y, yaw, _ = mic
+            if map_heading:
+                yaw = 0.0
             bearing = math.remainder(yaw + msg.azimuth_rad, math.tau) if math.isfinite(msg.azimuth_rad) else None
             # The bus uses simulator source IDs for deduplication. Policy IDs
             # identify observations within one robot and episode only.
@@ -425,7 +434,7 @@ class TeamSearchNode(ArenaMixinNode):
                     listeners.append(Listener(name, (pose[0], pose[1]), still, audio, ready, robot.role, coverage))
                 for row in heard:
                     xy, bearing, stamp = row["xy"], row["bearing_rad"], row["stamp_ns"]
-                    if isinstance(xy, list) and isinstance(bearing, (float, int)) and type(stamp) is int and now-stamp <= NS:
+                    if isinstance(xy, list) and isinstance(bearing, (float, int)) and type(stamp) is int and now-stamp <= 4 * NS:
                         bearings.append(Detection(name, (float(xy[0]), float(xy[1])), bearing, stamp/NS, str(row["event_id"])))
             robots[name] = dict(
                 pose=pose, velocity=vel, nav=robot.navigation, role=robot.role, detections=heard, since_detection_ns=heard[-1]["age_ns"] if heard else None,
