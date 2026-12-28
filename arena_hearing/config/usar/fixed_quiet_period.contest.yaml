@@ -9,5 +9,5 @@
   robot.hearing.team.enabled: true
   robot.hearing.team.policy: fixed_quiet_period
   # Zero-budget control. Freeze the measured values before benchmarking.
-  robot.hearing.team.fixed_quiet_period.budget_ns: 0
+  robot.hearing.team.fixed_quiet_period.budget_ns: "0"
   robot.hearing.team.fixed_quiet_period.reference: zero-control

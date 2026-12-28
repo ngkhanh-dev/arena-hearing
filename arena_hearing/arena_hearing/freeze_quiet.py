@@ -54,7 +54,8 @@ def main() -> None:
     plan = freeze(args.trace, args.fixture)
     contest = yaml.safe_load(args.template.read_text())
     prefix = "robot.hearing.team.fixed_quiet_period."
-    contest[0][prefix + "budget_ns"] = plan.budget_ns
+    # Arena omits falsey launch arguments. Hearing coerces the string back to int.
+    contest[0][prefix + "budget_ns"] = str(plan.budget_ns)
     contest[0][prefix + "reference"] = plan.reference
     with args.output.open("x") as stream:
         yaml.safe_dump(contest, stream, sort_keys=False)

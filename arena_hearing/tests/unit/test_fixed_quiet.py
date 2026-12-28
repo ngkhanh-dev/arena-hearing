@@ -93,3 +93,24 @@ def test_freeze_checks_source_evidence_arm_and_horizon(tmp_path):
     rows[0]["arm"] = "wrong"
     with pytest.raises(ValueError, match="variant"):
         read()
+
+
+@pytest.mark.parametrize("budget", [0, 899100000])
+def test_frozen_launch_argument_survives_runner_filter(tmp_path, monkeypatch, budget):
+    import sys
+    from pathlib import Path
+
+    import yaml
+
+    from arena_hearing import freeze_quiet
+    from arena_hearing.params import TeamGroup
+
+    template = Path(__file__).parents[2] / "config/usar/fixed_quiet_period.contest.yaml"
+    output = tmp_path / "contest.yaml"
+    monkeypatch.setattr(freeze_quiet, "freeze", lambda *_: QuietPlan(budget, "reference"))
+    monkeypatch.setattr(sys, "argv", ["freeze", "trace", "fixture", str(template), str(output)])
+    freeze_quiet.main()
+    args = yaml.safe_load(output.read_text())[0]
+    raw = args["robot.hearing.team.fixed_quiet_period.budget_ns"]
+    assert raw  # runner_plan skips falsey values
+    assert TeamGroup.FIXED_BUDGET.coerce(raw) == budget
