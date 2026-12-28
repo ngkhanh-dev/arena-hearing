@@ -1,1 +1,1 @@
-ARM = "v6b"
+ARM = "v6c"
